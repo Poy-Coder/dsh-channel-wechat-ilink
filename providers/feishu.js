@@ -75,6 +75,21 @@ const firstNonEmpty = (...values) => {
   return ''
 }
 
+/**
+ * Which SDK domain a region means.
+ *
+ * `WSClient` defaults `domain` to `Domain.Feishu`, so an international app dials the
+ * China host and the handshake answers `1000040351 Incorrect domain name` — `ready`
+ * stays false and no message ever arrives. REST is unaffected because it uses
+ * `baseUrl`, which is why only the long connection broke (issue #8).
+ *
+ * @param {string} region 'feishu' | 'lark'
+ * @param {{ Feishu: unknown, Lark: unknown }} Domain the SDK's Domain enum
+ */
+export function wsDomainOf(region, Domain) {
+  return String(region ?? '').toLowerCase() === 'lark' ? Domain.Lark : Domain.Feishu
+}
+
 /** Merge row config, environment, and the credentials file into one settings view. */
 export function resolveSettings(config = {}) {
   const env = globalThis.process?.env ?? {}
@@ -1148,6 +1163,13 @@ export function createFeishuProvider(config = {}, deps = {}) {
           client = new Lark.WSClient({
             appId: resolved.appId,
             appSecret: resolved.appSecret,
+            // The SDK defaults `domain` to Domain.Feishu. An international (Lark)
+            // app then dials the wrong host: the handshake answers
+            // `1000040351 Incorrect domain name`, `ready` never becomes true, and
+            // inbound messages silently stop arriving. REST calls are fine because
+            // they go through `baseUrl` — only the long connection is affected
+            // (issue #8).
+            domain: wsDomainOf(resolved.region, Lark.Domain),
             loggerLevel: Lark.LoggerLevel?.info,
             // 60 s without a pong (or any inbound frame) after a ping ⇒ the
             // socket is presumed dead and gets terminated to reconnect.
