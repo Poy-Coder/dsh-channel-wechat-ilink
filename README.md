@@ -24,7 +24,7 @@ dsh plugin add dsh-channel-wechat-ilink
 
 ```bash
 dsh plugin add https://github.com/Poy-Coder/dsh-channel-wechat-ilink
-dsh plugin add https://github.com/Poy-Coder/dsh-channel-wechat-ilink/releases/download/v0.1.37/dsh-channel-wechat-ilink-0.1.37.tgz
+dsh plugin add https://github.com/Poy-Coder/dsh-channel-wechat-ilink/releases/download/v0.1.38/dsh-channel-wechat-ilink-0.1.38.tgz
 ```
 
 依赖必须用扁平结构装（非 ASCII 目录下 pnpm 的软链会把路径写坏）：`pnpm install --node-linker=hoisted`。
@@ -93,7 +93,7 @@ dsh plugin add https://github.com/Poy-Coder/dsh-channel-wechat-ilink/releases/do
 | `/model` | 看当前模型；`/model provider/model` 切换 |
 | `/think` | 看思考强度；`/think low`、`/think medium`、`/think high`，或 `/think default` 恢复默认 |
 
-**会话怎么落**：一个微信私聊对应一个 DSH 会话，落在独立工作区（默认 `<非系统盘>/dsh/wechat`），在 DSH 左侧列表里和桌面会话并排显示。`/new` 之后换一段新的，旧的不删。
+**会话怎么落**：一个微信私聊对应一个 DSH 会话，落在独立工作区。默认：Windows 取非系统盘 `<盘符>/dsh/wechat`；Linux/macOS 优先 `$DSH_HOME/dsh/wechat`（没设 `DSH_HOME` 才回落到 `~/dsh/wechat`）。显式 `workspacePath` 永远优先，升级不会覆盖你写死的值。`/new` 之后换一段新的，旧的不删。
 
 **进度感**：收到消息立刻显示「对方正在输入…」，每 5 秒续期，长任务期间不会消失；超过 `textProgressSeconds`（默认 30 秒）还没有正文才补一条文字进度（`还在跑 · 正在执行 xxx · 已用时 35s`）。嫌吵把 `textProgressSeconds` 设成 `0`，就只剩「正在输入」。
 

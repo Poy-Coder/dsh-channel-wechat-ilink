@@ -1673,10 +1673,17 @@ const PACKAGE_DIR = dirname(fileURLToPath(import.meta.url))
  * WeChat sessions under 微信, and the two never share a directory unless the row
  * config points them at the same `workspacePath`.
  */
-function defaultWorkspacePath(config) {
+export function defaultWorkspacePath(config, platform = process.platform) {
   const dirName = channelProfile(config).fileSlug
   const home = homedir()
-  if (process.platform !== 'win32') return join(home, 'dsh', dirName)
+  if (platform !== 'win32') {
+    // DSH_HOME is where the rest of this plugin already keeps state, credentials
+    // and logs. Defaulting sessions to `~/dsh/<slug>` puts them on the root
+    // filesystem, which is the wrong disk on small-eMMC hosts (issue #2).
+    const configuredHome = String(process.env.DSH_HOME ?? '').trim()
+    if (configuredHome) return join(configuredHome, 'dsh', dirName)
+    return join(home, 'dsh', dirName)
+  }
   const systemDrive = String(process.env.SystemDrive ?? 'C:').trim().toLowerCase()
   const installDrive = (() => {
     const dir = String(process.env.DSH_INSTALL_DIR ?? '').trim()
