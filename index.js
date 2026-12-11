@@ -110,6 +110,14 @@ export const Config = z.object({
   appSecret: z.string().default('').description('Optional app secret; prefer the credentials store or credentials file.'),
   botToken: z.string().default('').description('WeChat (iLink) bot token; prefer ~/.dsh/wechat-channel.json written by scripts/wechat-login.mjs.'),
   accountId: z.string().default('').description('WeChat (iLink) bot account id (ilink_bot_id) paired with botToken.'),
+  accounts: z.array(z.object({
+    id: z.string().default(''),
+    label: z.string().default(''),
+    accountId: z.string().default(''),
+    botToken: z.string().default(''),
+    allowedUsers: z.array(z.string()).default([]),
+  })).default([])
+    .description('WeChat 多账号：每个条目一个 bot。每个账号独立状态文件、独立会话，并在 workspacePath 下单独建子工作区。留空保持单账号行为。'),
   baseUrl: z.string().default('').description('Transport base URL override (iLink API host for WeChat); empty uses the provider default.'),
   defaultChatId: z.string().default('').description('Destination used when a tool call omits receiveId.'),
   logFile: z.string().default('').description('Inbound diagnostics log path.'),
@@ -239,7 +247,16 @@ let flushRan = 0
 const observeStats = { mismatch: 0, noFrame: 0, start: 0, end: 0, chunk: 0 }
 let lastObserve = ''
 let lastStreamShape = ''
-let channelRuntime
+// One channel runtime per account: streaming, questions and approvals resolve
+// through the config that owns the session, not through a single global.
+const channelRuntimes = new Map()
+const runtimeKeyOf = (config) => channelStatePath(config ?? {})
+function setChannelRuntime(config, runtime) { channelRuntimes.set(runtimeKeyOf(config), runtime) }
+function channelRuntimeFor(config) { return channelRuntimes.get(runtimeKeyOf(config)) }
+function anyChannelRuntime() {
+  const all = [...channelRuntimes.values()]
+  return all.length > 0 ? all[all.length - 1] : undefined
+}
 
 const describeShape = (value) => {
   if (value === null || value === undefined) return String(value)
@@ -272,7 +289,7 @@ export function streamStats() {
 }
 
 /** Subscribe the channel to one agent's live token stream (idempotent). */
-export function watchAgentStreams(agent, runtime = channelRuntime) {
+export function watchAgentStreams(agent, runtime = anyChannelRuntime()) {
   const session = agent?.session
   const id = session?.id ?? agent?.id
   if (!id || streamWatchers.has(id)) return false
@@ -346,7 +363,7 @@ function loadChatMemory(config) {
 /** Session events arrive hot; the state file is read at most once a second. */
 let activeCache = { key: '', value: '', at: 0 }
 function activeSessionId(config) {
-  const key = String(config?.sessionId ?? '')
+  const key = `${channelStatePath(config ?? {})}|${String(config?.sessionId ?? '')}`
   const now = Date.now()
   if (activeCache.key === key && now - activeCache.at < 1_000) return activeCache.value
   activeCache = { key, value: currentSessionId(config), at: now }
@@ -1942,7 +1959,15 @@ const CONNECTION_NOTICE_MIN_MS = 10 * 60_000
 const RUNTIME_HEARTBEAT_MS = 5 * 60_000
 
 /** The one plugin-owned live agent, activated on demand for the inbound session. */
-let ownedHandle
+// One plugin-owned agent handle per account: releasing one account's agent must
+// not touch another account's session.
+const ownedHandles = new Map()
+const ownedKeyOf = (config) => channelStatePath(config ?? {})
+function ownedHandleOf(config) { return ownedHandles.get(ownedKeyOf(config)) }
+function setOwnedHandle(config, handle) {
+  if (handle) ownedHandles.set(ownedKeyOf(config), handle)
+  else ownedHandles.delete(ownedKeyOf(config))
+}
 let lastInboundAt = 0
 
 /**
@@ -2418,9 +2443,10 @@ async function resolveInboundAgent(ctx, config) {
     applyPermissionPreset(ctx, config, live)
     return { agent: live, via: 'live' }
   }
-  if (ownedHandle && ctx.agents?.get?.(ownedHandle.agent.session.id) === ownedHandle.agent) {
-    applyPermissionPreset(ctx, config, ownedHandle.agent)
-    return { agent: ownedHandle.agent, via: 'owned' }
+  const owned = ownedHandleOf(config)
+  if (owned && ctx.agents?.get?.(owned.agent.session.id) === owned.agent) {
+    applyPermissionPreset(ctx, config, owned.agent)
+    return { agent: owned.agent, via: 'owned' }
   }
 
   const mode = String(config.sessionMode ?? 'resume').toLowerCase()
@@ -2431,13 +2457,14 @@ async function resolveInboundAgent(ctx, config) {
   const composition = await presetCompositionFor(ctx, config, sessionId)
   const presetLabel = composition.agentPreset === undefined ? '' : `(preset=${composition.agentPreset})`
   try {
-    ownedHandle = await ctx.agents.resume({
+    const resumed = await ctx.agents.resume({
       resumeSessionId: sessionId,
       agentOptions,
       setup: composition.setup,
     })
-    applyPermissionPreset(ctx, config, ownedHandle.agent)
-    return { agent: ownedHandle.agent, via: `resume${presetLabel}` }
+    setOwnedHandle(config, resumed)
+    applyPermissionPreset(ctx, config, resumed.agent)
+    return { agent: resumed.agent, via: `resume${presetLabel}` }
   } catch (error) {
     resumeFailure = errorText(error)
     if (mode !== 'create') return { reason: `resume failed: ${resumeFailure}` }
@@ -2445,7 +2472,7 @@ async function resolveInboundAgent(ctx, config) {
 
   const cwd = createCwdFor(config)
   try {
-    ownedHandle = await ctx.agents.create({
+    const created = await ctx.agents.create({
       sessionId,
       agentOptions,
       meta: {
@@ -2454,11 +2481,12 @@ async function resolveInboundAgent(ctx, config) {
       },
       setup: composition.setup,
     })
-    applyPermissionPreset(ctx, config, ownedHandle.agent)
+    setOwnedHandle(config, created)
+    applyPermissionPreset(ctx, config, created.agent)
     // The workspace attach happens after the first prompt is delivered and the
     // session is named, so the list row never appears unnamed (see
     // ensureSessionTitle); the caller publishes it.
-    return { agent: ownedHandle.agent, via: `create(cwd=${cwd})${presetLabel}`, created: true }
+    return { agent: created.agent, via: `create(cwd=${cwd})${presetLabel}`, created: true }
   } catch (error) {
     return { reason: `create failed: ${errorText(error)} (resume failed: ${resumeFailure})` }
   }
@@ -2494,14 +2522,15 @@ function lastSessionEventTime(handle) {
  * first writer is exclusive. Never releases with a turn in flight.
  */
 export async function releaseOwnedAgentIfIdle(config) {
-  if (!ownedHandle) return
+  const owned = ownedHandleOf(config)
+  if (!owned) return
   const minutes = Number(config.idleReleaseMinutes ?? 30)
   if (!Number.isFinite(minutes) || minutes <= 0) return
-  const idleFor = Date.now() - Math.max(lastInboundAt, lastSessionEventTime(ownedHandle))
+  const idleFor = Date.now() - Math.max(lastInboundAt, lastSessionEventTime(owned))
   if (idleFor < minutes * 60_000) return
-  const handle = ownedHandle
+  const handle = owned
   if (!(await isAgentIdle(handle.agent))) return
-  ownedHandle = undefined
+  setOwnedHandle(config, undefined)
   try {
     await handle.dispose()
   } catch (error) {
@@ -2515,6 +2544,67 @@ export async function releaseOwnedAgentIfIdle(config) {
 function channelStatePath(config) {
   return String(config.stateFile ?? '').trim()
     || join(dshHomeDir(), `${channelProfile(config).fileSlug}-channel-state.json`)
+}
+
+/** Directory/file-safe key for an account id (ASCII, used in file names). */
+export function accountKey(value) {
+  return String(value ?? '').trim().replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'account'
+}
+
+/** Directory name for a sub-workspace: keeps Unicode labels, strips path unsafe chars. */
+export function accountDirName(value) {
+  const cleaned = String(value ?? '')
+    .replace(/[\\/:*?"<>|\u0000-\u001f]+/g, '-')
+    .replace(/^\.+$/, '')
+    .trim()
+  return cleaned || 'account'
+}
+
+/**
+ * The channel's account list.
+ *
+ * Empty `accounts` means the legacy single-account setup: the provider resolves
+ * its own credentials and every path/state file stays exactly as before.
+ * @returns {Array<{id: string, label: string, accountId: string, botToken: string}>}
+ */
+export function channelAccounts(config) {
+  const raw = Array.isArray(config?.accounts) ? config.accounts : []
+  const seen = new Set()
+  const out = []
+  for (const [index, entry] of raw.entries()) {
+    if (!entry || typeof entry !== 'object') continue
+    const accountId = String(entry.accountId ?? '').trim()
+    const botToken = String(entry.botToken ?? '').trim()
+    if (!accountId && !botToken) continue
+    const id = accountKey(String(entry.id ?? '').trim() || accountId || `account-${index + 1}`)
+    if (seen.has(id)) continue
+    seen.add(id)
+    const allowedUsers = Array.isArray(entry.allowedUsers) ? entry.allowedUsers.map((value) => String(value).trim()).filter(Boolean) : []
+    out.push({ id, label: String(entry.label ?? '').trim() || id, accountId, botToken, allowedUsers })
+  }
+  return out
+}
+
+/**
+ * Per-account view of the row config: its own state file (session, owner, seen
+ * events), its own session fields and a sub-workspace under the channel's
+ * workspace directory. The base config is returned untouched when there is no
+ * account, so a single-account deployment keeps its current files and paths.
+ */
+export function configForAccount(config, account) {
+  if (!account) return config
+  const base = workspacePathFor(config)
+  const dir = join(base, accountDirName(account.label || account.id))
+  const stateFile = channelStatePath(config).replace(/\.json$/i, '') + `.${account.id}.json`
+  return {
+    ...config,
+    accountId: account.accountId,
+    botToken: account.botToken,
+    stateFile,
+    workspacePath: dir,
+    cwd: dir,
+    ...(Array.isArray(account.allowedUsers) && account.allowedUsers.length > 0 ? { allowedUsers: account.allowedUsers } : {}),
+  }
 }
 
 function readChannelState(config) {
@@ -2680,7 +2770,7 @@ function currentSessionId(config) {
 
 /** Send one plain-text message through the provider (used for `/new` confirmation). */
 async function sendChannelText(config, chatId, text, signal) {
-  return await provider().sendText({ chatId, text }, signal)
+  return await provider().sendText({ chatId, text, accountId: config.accountId }, signal)
 }
 
 /**
@@ -2712,8 +2802,8 @@ async function switchToNewSession(ctx, config, { chatId, senderId, firstMessage 
   // unnamed row in the list is worse than a one-second delay.
   applyPermissionPreset(ctx, config, handle.agent)
 
-  const previous = ownedHandle
-  ownedHandle = handle
+  const previous = ownedHandleOf(config)
+  setOwnedHandle(config, handle)
   writeChannelState(config, { sessionId })
   invalidateActiveSession()
   lastInboundAt = Date.now()
@@ -2782,7 +2872,7 @@ const HELP_TEXT = [
   '/new [内容] — 开一段新会话（带内容则作为第一条消息）',
   '/rename <标题> — 给当前会话改名',
   '/stop — 中断进行中的回合',
-  '/model — 看当前模型与可用模型；/model provider/model 切换',
+  '/model — 看当前模型与可用模型；回复编号切换，也可 /model provider/model',
   '/think — 看思考强度档位；/think low|medium|high 或 /think default',
 ].join('\n')
 
@@ -2817,37 +2907,36 @@ async function modelCatalog(ctx, providerFilter) {
 
 const effortLabel = (selection) => (selection?.reasoningEffort ? ` · 思考 ${selection.reasoningEffort}` : '')
 
-/** `/model` — list or switch. Returns the reply text. */
-export async function modelCommand(ctx, config, args) {
-  const { agent } = await liveAgentOf(ctx, config)
-  if (!agent?.model) return '当前会话未激活。先发一条消息，或 /new 建一段会话。'
+/**
+ * The catalog a `/model` listing printed, per chat. A bare number as the very next
+ * message answers that listing, the way the old channel behaved; the entry is
+ * consumed by that one reply and expires, so a stray digit later cannot switch a
+ * model behind the user's back.
+ */
+const pendingModelLists = new Map()
+const MODEL_LIST_TTL_MS = 10 * 60_000
+
+/**
+ * The row a bare reply selects from the listing this chat just printed.
+ * Consumes the listing whether or not the text is a usable index.
+ * @param {string} chatId - the chat the listing was printed in.
+ * @param {string} text - the inbound message text.
+ * @returns {{provider: string, id: string} | undefined} the picked row.
+ */
+export function takeListedModelPick(chatId, text) {
+  const listing = pendingModelLists.get(chatId)
+  if (!listing) return undefined
+  pendingModelLists.delete(chatId)
+  if (Date.now() - listing.at > MODEL_LIST_TTL_MS) return undefined
+  const trimmed = String(text ?? '').trim()
+  if (!/^\d+$/.test(trimmed)) return undefined
+  const index = Number(trimmed) - 1
+  return index >= 0 && index < listing.rows.length ? listing.rows[index] : undefined
+}
+
+/** Switch the live agent's route, keeping a compatible effort. Returns the reply text. */
+async function applyModelSelection(ctx, agent, provider, model) {
   const current = agent.model.current?.()
-  const wanted = String(args ?? '').trim()
-  if (!wanted) {
-    const rows = await modelCatalog(ctx)
-    const head = current
-      ? `当前：${current.provider}/${current.model}${effortLabel(current)}`
-      : '当前：未记录'
-    if (!rows) return `${head}\n宿主未暴露模型目录，可用 /model provider/model 直接指定。`
-    const lines = rows.slice(0, 30).map((row) => `${row.provider}/${row.id}`)
-    return [head, `可用（${rows.length}）：`, ...lines, rows.length > 30 ? `…共 ${rows.length} 个，用 /model provider/model 直接切` : '']
-      .filter(Boolean).join('\n')
-  }
-  let provider
-  let model
-  if (wanted.includes('/')) {
-    [provider, model] = wanted.split('/', 2)
-  } else {
-    const rows = (await modelCatalog(ctx)) ?? []
-    const matches = rows.filter((row) => row.id === wanted)
-    if (matches.length === 0) return `找不到模型 ${wanted}。先发 /model 看列表。`
-    if (matches.length > 1) {
-      return `模型 ${wanted} 出现在多个 provider 下，请用 provider/model 指定：`
-        + matches.map((row) => `${row.provider}/${row.id}`).join(', ')
-    }
-    provider = matches[0].provider
-    model = matches[0].id
-  }
   const llm = ctx.get?.('llm')
   if (!llm?.resolveModelInfo) return '宿主未暴露模型目录，无法校验这个路由。'
   let info
@@ -2862,6 +2951,58 @@ export async function modelCommand(ctx, config, args) {
     : info?.reasoning?.defaultEffort
   agent.model.select({ provider, model, ...(keep ? { reasoningEffort: keep } : {}) })
   return `已切到 ${provider}/${model}${keep ? ` · 思考 ${keep}` : ''}`
+}
+
+/** `/model` — list or switch. Returns the reply text. */
+export async function modelCommand(ctx, config, args, chatId) {
+  const { agent } = await liveAgentOf(ctx, config)
+  if (!agent?.model) return '当前会话未激活。先发一条消息，或 /new 建一段会话。'
+  const current = agent.model.current?.()
+  const wanted = String(args ?? '').trim()
+  if (!wanted) {
+    const rows = await modelCatalog(ctx)
+    const head = current
+      ? `当前：${current.provider}/${current.model}${effortLabel(current)}`
+      : '当前：未记录'
+    if (!rows) return `${head}\n宿主未暴露模型目录，可用 /model provider/model 直接指定。`
+    const currentKey = current ? `${current.provider}/${current.model}` : undefined
+    const lines = rows.slice(0, 30).map((row, index) => {
+      const key = `${row.provider}/${row.id}`
+      return `${index + 1}. ${key}${key === currentKey ? '  ← 当前' : ''}`
+    })
+    // The rows are the full catalog; the bare-number reply indexes into that same
+    // order, so the pick cannot land on a different model than the one printed.
+    if (chatId) pendingModelLists.set(chatId, { rows, at: Date.now() })
+    return [
+      head,
+      `可用（${rows.length}），回复编号即可切换（也可 /model provider/model）：`,
+      ...lines,
+      rows.length > 30 ? `…共 ${rows.length} 个，这里只列前 30 个` : '',
+    ].filter(Boolean).join('\n')
+  }
+  let provider
+  let model
+  if (/^\d+$/.test(wanted)) {
+    const rows = (await modelCatalog(ctx)) ?? []
+    const index = Number(wanted) - 1
+    if (rows.length === 0) return `找不到模型 ${wanted}。先发 /model 看列表。`
+    if (index < 0 || index >= rows.length) return `编号 ${wanted} 超出范围（1-${rows.length}）。先发 /model 看列表。`
+    provider = rows[index].provider
+    model = rows[index].id
+  } else if (wanted.includes('/')) {
+    [provider, model] = wanted.split('/', 2)
+  } else {
+    const rows = (await modelCatalog(ctx)) ?? []
+    const matches = rows.filter((row) => row.id === wanted)
+    if (matches.length === 0) return `找不到模型 ${wanted}。先发 /model 看列表。`
+    if (matches.length > 1) {
+      return `模型 ${wanted} 出现在多个 provider 下，请用 provider/model 指定：`
+        + matches.map((row) => `${row.provider}/${row.id}`).join(', ')
+    }
+    provider = matches[0].provider
+    model = matches[0].id
+  }
+  return await applyModelSelection(ctx, agent, provider, model)
 }
 
 /** `/think` — show or set the reasoning effort of the current model. */
@@ -2948,6 +3089,12 @@ export async function statusText(ctx, config, chatId) {
     `问答：${config.questionCards === false ? '关闭' : '开启'}${pendingQuestions.size > 0 ? `（等待回答 ${pendingQuestions.size}）` : ''}`,
     `审批：${config.approvalPrompts === false ? '关闭' : '开启'}${pendingApprovals.size > 0 ? `（等待批准 ${pendingApprovals.size}）` : ''}`,
     `提供方：${provider().id}`,
+    ...(channelAccounts(config).length > 0
+      ? [`账号：${channelAccounts(config).map((account) => {
+        const bound = currentSessionId(configForAccount(config, account))
+        return `${account.label}${bound ? `（${bound.slice(0, 8)}）` : '（未绑定）'}`
+      }).join(' · ')}`]
+      : []),
     ...(updateNotice(versionState) ? [updateNotice(versionState)] : []),
     `补拉：${config.reconcile === false
       ? '已关闭（只靠长连接，不消耗 API 配额）'
@@ -3063,7 +3210,7 @@ export async function handleSlashCommand(ctx, config, { name, args, chatId, send
     }
 
     case 'model': {
-      await reply(await modelCommand(ctx, config, args))
+      await reply(await modelCommand(ctx, config, args, chatId))
       log('model', { args: args || '(list)' })
       return true
     }
@@ -3265,6 +3412,28 @@ export async function handleInboundEvent(ctx, config, data, seen) {
   // A pending question owns the next reply in its chat: a numbered, labelled or
   // free-text answer settles the tool call instead of starting a new turn.
   if (consumeQuestionTextAnswer(ctx, config, { chatId, senderId, text })) {
+    markSeen()
+    return
+  }
+
+  // A bare number answers the `/model` listing this chat just printed. This runs
+  // after approvals and questions on purpose: they own numeric replies ("1 允许"),
+  // so the model list only sees a digit nobody else claimed.
+  const pickedModel = takeListedModelPick(chatId, text)
+  if (pickedModel) {
+    const { agent } = await liveAgentOf(ctx, config)
+    const answer = agent?.model
+      ? await applyModelSelection(ctx, agent, pickedModel.provider, pickedModel.id)
+      : '当前会话未激活。先发一条消息，或 /new 建一段会话。'
+    try {
+      await sendChannelText(config, chatId, answer)
+    } catch (error) {
+      warnTo(ctx, `model pick reply failed: ${errorText(error)}`)
+    }
+    log({
+      event: 'inbound', result: 'model-pick',
+      provider: pickedModel.provider, model: pickedModel.id, senderId, chatId,
+    })
     markSeen()
     return
   }
@@ -4494,6 +4663,46 @@ async function flushPendingInbound(ctx, config, seen) {
 }
 
 function startInbound(ctx, config) {
+  const accounts = channelAccounts(config)
+  if (accounts.length === 0) {
+    startInboundForAccount(ctx, config, undefined)
+    return
+  }
+
+  const started = new Set()
+  const startOne = (account) => {
+    if (!account || started.has(account.id)) return
+    started.add(account.id)
+    startInboundForAccount(ctx, configForAccount(config, account), account)
+  }
+  for (const account of accounts) startOne(account)
+
+  // 扫码免重启：`wechat-accounts.json` 里新出现的账号自动接入（最多 15 秒）。
+  ctx.inject(['agents'], (scoped) => {
+    scoped.effect(() => {
+      const timer = setInterval(() => {
+        let extra = []
+        try { extra = provider().extraAccounts?.() ?? [] } catch { extra = [] }
+        for (const entry of extra) {
+          const id = accountKey(String(entry?.id ?? '').trim() || String(entry?.accountId ?? ''))
+          if (started.has(id)) continue
+          startOne({
+            id,
+            label: String(entry?.label ?? '').trim() || id,
+            accountId: String(entry?.accountId ?? '').trim(),
+            botToken: '',
+            allowedUsers: [],
+          })
+          logInbound(config, { event: 'account', result: 'hot-added', account: id })
+        }
+      }, 15_000)
+      timer.unref?.()
+      return () => clearInterval(timer)
+    })
+  })
+}
+
+function startInboundForAccount(ctx, config, account) {
   ctx.inject(['agents'], (scoped) => {
     scoped.effect(() => {
       let disposed = false
@@ -4506,18 +4715,18 @@ function startInbound(ctx, config) {
       // an event the previous process already handled.
       for (const eventId of loadSeenEvents(config)) seen.add(eventId)
       bindOwnerFromCredentials(config)
-      channelRuntime = { ctx: scoped, config }
+      setChannelRuntime(config, { ctx: scoped, config })
       // The active session may already be live from an earlier message; its
       // policy must match the channel's preset even before the next inbound one,
       // and live tokens arrive only on the agent's own context.
       try {
         for (const liveAgent of scoped.agents?.list?.() ?? []) {
           applyWorkspacePermissionPreset(scoped, config, liveAgent.session ?? liveAgent)
-          watchAgentStreams(liveAgent, channelRuntime)
+          watchAgentStreams(liveAgent, channelRuntimeFor(config))
         }
       } catch { /* best effort */ }
       const offSessionEvent = scoped.on?.('session/event', (session, event) => {
-        if (event?.type === 'turn/start') watchAgentStreams(scoped.agents?.get?.(session?.id), channelRuntime)
+        if (event?.type === 'turn/start') watchAgentStreams(scoped.agents?.get?.(session?.id), channelRuntimeFor(config))
         observeSessionEvent(scoped, config, session, event)
       })
 
@@ -4599,7 +4808,7 @@ function startInbound(ctx, config) {
         const since = Math.max(Number(inboundSnapshot().lastInboundAt ?? 0), Date.now() - RECONCILE_WINDOW_MS) - 5_000
         let items = []
         try {
-          items = await provider().listRecentMessages({ chatId, sinceMs: since, limit: 50 })
+          items = await provider().listRecentMessages({ chatId, sinceMs: since, limit: 50, accountId: config.accountId })
         } catch (error) {
           logInbound(config, { event: 'reconcile', result: 'failed', reason: errorText(error) })
           return
@@ -4673,6 +4882,7 @@ function startInbound(ctx, config) {
       }
       void (async () => {
         const cleanup = await provider().connect({
+          accountId: account?.accountId,
           onEvent: async (data) => {
             try {
               await handleInboundEvent(scoped, config, data, seen)
@@ -4775,10 +4985,10 @@ function startInbound(ctx, config) {
         for (const pending of [...pendingApprovals.values()]) finishApproval(config, pending, 'cancelled')
         try { connectionCleanup() } catch { /* ignore */ }
         disposeAgentStreams()
-        channelRuntime = undefined
+        channelRuntimes.delete(runtimeKeyOf(config))
         setInboundState(config, { ready: false, transport: 'websocket', error: 'closed' })
-        const handle = ownedHandle
-        ownedHandle = undefined
+        const handle = ownedHandleOf(config)
+        setOwnedHandle(config, undefined)
         if (handle) void Promise.resolve(handle.dispose()).catch(() => {})
       }
     })

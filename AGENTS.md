@@ -3,6 +3,18 @@
 This bundle carries the same channel framework as `dsh-channel-feishu`, but the
 transport is WeChat (iLink / ClawBot). The steps that differ:
 
+## 0. Multi-account (0.1.37+)
+
+- `accounts: [{ id, label, accountId, botToken?, allowedUsers? }]` turns one row
+  into several bots: each account gets its own state file
+  (`<state>-<id>.json`), its own session, and a sub-workspace
+  (`<workspacePath>/<label>`). `allowedUsers` on an account overrides the global list.
+- `wechat-login.mjs --account <id>` writes `~/.dsh/wechat-accounts.json`; new
+  entries there are picked up within 15 s without a restart. Removing an account
+  still needs a restart.
+- Single-account rows (no `accounts`) keep the old file layout unchanged.
+- **Not verified on a real device with two accounts yet** — issues welcome.
+
 ## 1. Install
 
 ```bash

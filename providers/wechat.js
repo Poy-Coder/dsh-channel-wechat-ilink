@@ -54,6 +54,18 @@ const TYPING_OFF = 2
 
 const homeDir = () => String(process.env.DSH_HOME ?? '').trim() || join(homedir(), '.dsh')
 export const wechatCredentialsFilePath = () => join(homeDir(), 'wechat-channel.json')
+
+/** Multi-account credentials, keyed by the account id used in the row config. */
+export const wechatAccountsFilePath = () => join(homeDir(), 'wechat-accounts.json')
+
+export function readWechatAccountsFile() {
+  try {
+    const parsed = JSON.parse(readFileSync(wechatAccountsFilePath(), 'utf8'))
+    return parsed && typeof parsed === 'object' ? parsed : {}
+  } catch {
+    return {}
+  }
+}
 const contextTokenPath = () => join(homeDir(), 'wechat-context-tokens.json')
 const mediaDir = () => join(homeDir(), 'wechat-inbound-files')
 
@@ -520,6 +532,23 @@ export function createWechatProvider(config = {}, deps = {}) {
     firstSegmentChars: Number.POSITIVE_INFINITY,
   }
   const settingsOf = () => resolveWechatSettings(config)
+  // Per-account settings: one row can carry several WeChat bots, so every request
+  // must use the token of the account that owns the conversation.
+  const chatAccounts = new Map()
+  function accountSettings(accountId) {
+    const wanted = String(accountId ?? '').trim()
+    if (!wanted) return settingsOf()
+    const list = Array.isArray(config?.accounts) ? config.accounts : []
+    const entry = list.find((item) => item && (String(item.accountId ?? '') === wanted || String(item.id ?? '') === wanted)) ?? {}
+    const stored = readWechatAccountsFile()
+    const fileEntry = stored[wanted]
+      ?? Object.values(stored).find((value) => value && String(value.accountId ?? '') === wanted)
+      ?? {}
+    const wantedId = String(entry.accountId ?? fileEntry.accountId ?? '').trim()
+    const wantedToken = String(entry.botToken ?? fileEntry.botToken ?? '').trim()
+    if (!wantedId && !wantedToken) return settingsOf()
+    return resolveWechatSettings({ ...config, accountId: wantedId, botToken: wantedToken })
+  }
 
   /**
    * The protocol's typing indicator expires, so one report per turn is not
@@ -533,14 +562,14 @@ export function createWechatProvider(config = {}, deps = {}) {
     if (!entry) return
     typingLoops.delete(userId)
     if (entry.timer) clearInterval(entry.timer)
-    if (cancel) void typing(settingsOf(), userId, entry.contextToken, TYPING_OFF)
+    if (cancel) void typing(accountSettings(chatAccounts.get(userId)), userId, entry.contextToken, TYPING_OFF)
   }
 
   async function startTypingLoop(userId, contextToken) {
     // A second turn for the same user replaces the first one's indicator rather
     // than stacking timers: the status is per user.
     stopTypingLoop(userId, { cancel: false })
-    const first = await typing(settingsOf(), userId, contextToken, TYPING_ON)
+    const first = await typing(accountSettings(chatAccounts.get(userId)), userId, contextToken, TYPING_ON)
     if (!first.ok) {
       log({ event: 'typing', result: 'failed', reason: first.reason })
       return
@@ -554,7 +583,7 @@ export function createWechatProvider(config = {}, deps = {}) {
         // indicator would show progress that does not exist. Skip this beat only —
         // cancelling would drop the indicator for the rest of the turn.
         if (deps.isBlocked?.() === true) return
-        const renewal = await typing(settingsOf(), userId, contextToken, TYPING_ON)
+        const renewal = await typing(accountSettings(chatAccounts.get(userId)), userId, contextToken, TYPING_ON)
         if (renewal.ok) return
         typingTickets.delete(userId)
         const entry = typingLoops.get(userId)
@@ -599,8 +628,8 @@ export function createWechatProvider(config = {}, deps = {}) {
     }
   }
 
-  async function sendMessage(chatId, items, { omitContextToken = false, clientId, state = MSG_STATE_FINISH } = {}) {
-    const settings = settingsOf()
+  async function sendMessage(chatId, items, { omitContextToken = false, clientId, state = MSG_STATE_FINISH, accountId } = {}) {
+    const settings = accountSettings(accountId || chatAccounts.get(chatId))
     if (!settings.configured) throw new Error('微信通道未配置：缺少 botToken/accountId')
     const pausedUntil = wechatSessionPaused(settings.accountId)
     if (pausedUntil) {
@@ -622,7 +651,9 @@ export function createWechatProvider(config = {}, deps = {}) {
     return response?.message_id ?? ''
   }
 
-  async function sendText({ chatId, text }) {
+  async function sendText({ chatId, text, accountId }) {
+    const accountForChat = String(accountId ?? '').trim()
+    if (accountForChat && chatId) chatAccounts.set(String(chatId), accountForChat)
     const body = String(text ?? '')
     if (!body.trim()) return { ok: true, messageId: '', chatId }
     let messageId = ''
@@ -732,7 +763,7 @@ export function createWechatProvider(config = {}, deps = {}) {
     const plain = readFileSync(path)
     const ext = extname(name ?? path).toLowerCase()
     const isImage = ['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp'].includes(ext)
-    const uploaded = await uploadMedia(settingsOf(), plain, {
+    const uploaded = await uploadMedia(accountSettings(chatAccounts.get(chatId)), plain, {
       mediaType: isImage ? UPLOAD_IMAGE : UPLOAD_FILE,
       fileName: name ?? basename(path),
       toUserId: chatId,
@@ -796,11 +827,31 @@ export function createWechatProvider(config = {}, deps = {}) {
      * message into the user's chat. The live cursor is never written here: a cold
      * read must not make the poll skip ahead.
      */
-    async listRecentMessages({ sinceMs, limit } = {}) {
+    /**
+     * Accounts present in `wechat-accounts.json` but not in the row config.
+     * The channel starts them within one poll of the login finishing, so adding
+     * a WeChat account does not need a DSH restart.
+     */
+    extraAccounts() {
+      const configured = Array.isArray(config?.accounts) ? config.accounts : []
+      const known = new Set()
+      for (const entry of configured) {
+        if (!entry) continue
+        if (entry.id) known.add(String(entry.id))
+        if (entry.accountId) known.add(String(entry.accountId))
+      }
+      const stored = readWechatAccountsFile()
+      return Object.entries(stored)
+        .filter(([id, value]) => value && value.botToken
+          && !known.has(id) && !known.has(String(value.accountId ?? '')))
+        .map(([id, value]) => ({ id, label: id, accountId: String(value.accountId ?? '') }))
+    },
+
+    async listRecentMessages({ sinceMs, limit, accountId } = {}) {
       const now = Date.now()
       if (now - lastColdReadAt < COLD_READ_MIN_GAP_MS) return []
       let settings
-      try { settings = settingsOf() } catch { return [] }
+      try { settings = accountSettings(accountId) } catch { return [] }
       if (!settings?.botToken) return []
       const cursor = wechatCursorAtOrBefore(settings.accountId, Number(sinceMs) || 0)
       if (!cursor) return []
@@ -822,6 +873,7 @@ export function createWechatProvider(config = {}, deps = {}) {
             return !Number.isFinite(created) || created <= 0 || created >= since
           })
           .slice(0, size)
+          .map((message) => ({ ...message, __wechatAccountId: settings.accountId }))
       } catch (error) {
         const reason = String(error?.message ?? error)
         // A cold read answers immediately only when the old cursor still has
@@ -848,6 +900,10 @@ export function createWechatProvider(config = {}, deps = {}) {
 
     parseInbound(message) {
       const chatId = String(message?.from_user_id ?? '')
+      // The account that received this chat, so replies and typing go back out
+      // through the same bot instead of whichever account loaded last.
+      const accountId = String(message?.__wechatAccountId ?? '').trim()
+      if (accountId && chatId) chatAccounts.set(chatId, accountId)
       const messageId = String(message?.message_id ?? '')
       const chatType = String(message?.chattype ?? message?.chat_type ?? 'single') || 'single'
       if (chatType !== 'single') {
@@ -890,6 +946,7 @@ export function createWechatProvider(config = {}, deps = {}) {
       return {
         dedupeKey: messageId,
         chatId,
+        accountId,
         chatType: 'single',
         senderId: chatId,
         senderType: 'user',
@@ -1021,8 +1078,8 @@ export function createWechatProvider(config = {}, deps = {}) {
 
     normalizeCardAction() { return null },
 
-    async connect({ onEvent, onState }, signal) {
-      const settings = settingsOf()
+    async connect({ onEvent, onState, accountId }, signal) {
+      const settings = accountSettings(accountId)
       let stopped = false
       let ready = false
       // A dispose must also wake a pause/backoff sleep, not wait it out.
@@ -1113,7 +1170,7 @@ export function createWechatProvider(config = {}, deps = {}) {
                 continue
               }
               lastMessageAt = Date.now()
-              try { await onEvent(message) } catch (error) {
+              try { await onEvent(message.__wechatAccountId ? message : { ...message, __wechatAccountId: settings.accountId }) } catch (error) {
                 log({ event: 'inbound', result: 'handler-failed', reason: String(error).slice(0, 200) })
               }
             }

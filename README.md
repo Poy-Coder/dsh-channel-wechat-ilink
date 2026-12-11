@@ -24,7 +24,7 @@ dsh plugin add dsh-channel-wechat-ilink
 
 ```bash
 dsh plugin add https://github.com/Poy-Coder/dsh-channel-wechat-ilink
-dsh plugin add https://github.com/Poy-Coder/dsh-channel-wechat-ilink/releases/download/v0.1.36/dsh-channel-wechat-ilink-0.1.36.tgz
+dsh plugin add https://github.com/Poy-Coder/dsh-channel-wechat-ilink/releases/download/v0.1.37/dsh-channel-wechat-ilink-0.1.37.tgz
 ```
 
 依赖必须用扁平结构装（非 ASCII 目录下 pnpm 的软链会把路径写坏）：`pnpm install --node-linker=hoisted`。
@@ -133,6 +133,64 @@ dsh plugin add https://github.com/Poy-Coder/dsh-channel-wechat-ilink/releases/do
 ### 连接断开时不会吵你
 
 长轮询断开后要**持续 90 秒**才发通知——正常重连只要几秒，那种抖动你察觉不到，所以完全静默。只有通知过「断开」才会补发「已恢复」；10 分钟内断开 3 次以上只发一条「连接不稳定」。连接类通知最多 10 分钟一条。
+
+## 多账号（多个微信 bot）
+
+一个通道可以同时接多个微信 bot：每个账号有自己的状态文件、会话和子工作区。
+
+### 配置
+
+```yaml
+accounts:
+  - id: wx1            # 状态文件名用，仅 ASCII
+    label: 阿彻         # 子工作区目录名，可中文
+    accountId: 514c648b28c5@im.bot
+    botToken: <token>   # 可留空：从 ~/.dsh/wechat-accounts.json 读
+  - id: wx2
+    label: 小满
+    accountId: ...
+```
+
+多账号时 `allowedUsers` 建议留空：每个账号第一次发言的人自动成为该账号的 owner（owner 记在各自状态文件里）。要固定 owner 就把所有账号的 owner 都列上。
+
+- **账号级白名单**：`allowedUsers` 也可以写在账号条目里覆盖全局；留空继承全局。
+- **扫码免重启**：新账号写进 `~/.dsh/wechat-accounts.json` 后，最多 15 秒自动接入（删账号仍需重启）。
+
+### 操作步骤
+
+1. 每个微信号登录一次（`--begin` 出二维码，`--poll` 收结果，避免一条命令卡住等扫码）：
+
+   ```powershell
+   node <插件目录>\scripts\wechat-login.mjs --account wx1 --begin
+   # 把 qrImage 发给手机微信扫，然后：
+   node <插件目录>\scripts\wechat-login.mjs --account wx1 --poll
+   ```
+
+2. 在 profile 的 `cordis.patch.yml` 里给 `wechat-channel` 行加 `accounts`（override 会整体替换 config，原有字段保留）。
+
+3. 重启 DSH。
+
+4. 每个微信各发一句话，然后验证：
+   - `D:\dsh\wechat\<label>\` 出现子工作区；
+   - `~/.dsh/wechat-channel-state.<id>.json` 出现；
+   - 发 `/status` 能看到「账号：…」。
+
+5. 回滚：删掉 `accounts` 再重启，回到单账号；旧状态文件还在，旧会话继续用。
+
+### 实现路径
+
+- `index.js`：`channelAccounts()` 解析账号；`configForAccount()` 派生每账号的 `stateFile` / `workspacePath`；`startInbound()` 按账号各起一份（连接、补拉、空闲释放）；`channelRuntime` 与 `ownedHandle` 改成按账号的 Map。
+- `providers/wechat.js`：`connect({accountId})` 每账号一条长轮询；入站消息打 `__wechatAccountId`；`chatAccounts` 记 chat→账号，发送/正在输入/附件据此选 token。
+- `scripts/wechat-login.mjs`：`--account <id>` 把凭据写进 `~/.dsh/wechat-accounts.json`。
+
+## 更新计划
+
+- [x] **多账号**（issue #1）：一个实例绑定多个微信 bot，每个 bot 独立状态文件、会话与子工作区（已实现，见上）。iLink 协议本身支持多 Bot（同类项目 [openilink-hub](https://github.com/openilink/openilink-hub) 已做「多 Bot 管理」），难点是把 provider 单例、状态文件与 cursor 改成按账号隔离。
+- **多账号尚未实机验证**：目前只有单元/回归测试，没有用两个真实微信号走过完整链路；真机问题请提到 issue #1。
+- [ ] **多联系人分会话**：同一个 bot 下按发送者隔离会话；现在所有入站共用一个会话。
+- [x] 单 bot 接入（当前版本）。
+
+同类项目参考：openilink-hub 支持多账号绑定与自动续期；ComWeChatRobot 支持微信多开；wechaty 一个实例对应一个账号（多账号靠多实例）；chatgpt-on-wechat 以单账号运行为主。
 
 ## 遇到问题
 

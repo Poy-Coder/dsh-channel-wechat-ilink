@@ -22,6 +22,7 @@ const CLIENT_VERSION = '2.4.10'
 const BOT_TYPE = '3'
 const POLL_TIMEOUT_MS = 35_000
 const STATE_PATH = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'wechat-channel.json')
+const ACCOUNTS_PATH = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'wechat-accounts.json')
 
 const encodeVersion = (version) => {
   const [major = 0, minor = 0, patch = 0] = String(version).split('.').map((part) => parseInt(part, 10) || 0)
@@ -76,8 +77,26 @@ function saveCredential(payload) {
   writeFileSync(STATE_PATH, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 })
 }
 
+/** `--account <id>`: keep one credential per account so several bots can share a row. */
+function saveAccountCredential(id, payload) {
+  let all = {}
+  try { all = JSON.parse(readFileSync(ACCOUNTS_PATH, 'utf8')) } catch { all = {} }
+  all[id] = payload
+  mkdirSync(dirname(ACCOUNTS_PATH), { recursive: true })
+  writeFileSync(ACCOUNTS_PATH, `${JSON.stringify(all, null, 2)}\n`, { mode: 0o600 })
+}
+
 function readCredential() {
   try { return JSON.parse(readFileSync(STATE_PATH, 'utf8')) } catch { return undefined }
+}
+
+function accountIdFromArgv() {
+  const index = process.argv.indexOf('--account')
+  return index >= 0 ? String(process.argv[index + 1] ?? '').trim() : ''
+}
+
+function readAccountsFile() {
+  try { return JSON.parse(readFileSync(ACCOUNTS_PATH, 'utf8')) } catch { return {} }
 }
 
 if (process.argv.includes('--status')) {
@@ -86,7 +105,7 @@ if (process.argv.includes('--status')) {
     console.log('NOT_LOGGED_IN')
     process.exit(1)
   }
-  console.log(JSON.stringify({ loggedIn: true, accountId: saved.accountId, userId: saved.userId, baseUrl: saved.baseUrl, savedAt: saved.savedAt }))
+  console.log(JSON.stringify({ loggedIn: true, accountId: saved.accountId, userId: saved.userId, baseUrl: saved.baseUrl, savedAt: saved.savedAt, accounts: Object.keys(readAccountsFile()) }))
   process.exit(0)
 }
 
@@ -141,7 +160,9 @@ async function main() {
         savedAt: new Date().toISOString(),
       }
       saveCredential(saved)
-      console.log(`LOGIN_OK account=${saved.accountId} user=${saved.userId} base=${saved.baseUrl}`)
+      const accountArg = accountIdFromArgv() || saved.accountId
+      saveAccountCredential(accountArg, saved)
+      console.log(`LOGIN_OK account=${saved.accountId} user=${saved.userId} base=${saved.baseUrl} key=${accountArg}`)
       process.exit(0)
     }
     if (kind === 'expired') {
@@ -220,11 +241,14 @@ async function pollRun() {
       savedAt: new Date().toISOString(),
     }
     saveCredential(saved)
+    const accountArg = accountIdFromArgv() || saved.accountId
+    saveAccountCredential(accountArg, saved)
     try { unlinkSync(PENDING_PATH) } catch { /* gone */ }
     console.log(JSON.stringify({
       state: 'success',
       accountId: saved.accountId,
       userId: saved.userId,
+      key: accountArg,
       savedTo: STATE_PATH,
       next: '在 profile 里打开 inboundEnabled，然后发一条微信消息',
     }))
