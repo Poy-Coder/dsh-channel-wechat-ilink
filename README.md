@@ -24,7 +24,7 @@ dsh plugin add dsh-channel-wechat-ilink
 
 ```bash
 dsh plugin add https://github.com/Poy-Coder/dsh-channel-wechat-ilink
-dsh plugin add https://github.com/Poy-Coder/dsh-channel-wechat-ilink/releases/download/v0.1.40/dsh-channel-wechat-ilink-0.1.40.tgz
+dsh plugin add https://github.com/Poy-Coder/dsh-channel-wechat-ilink/releases/download/v0.1.41/dsh-channel-wechat-ilink-0.1.41.tgz
 ```
 
 依赖必须用扁平结构装（非 ASCII 目录下 pnpm 的软链会把路径写坏）：`pnpm install --node-linker=hoisted`。
@@ -121,7 +121,7 @@ dsh plugin add https://github.com/Poy-Coder/dsh-channel-wechat-ilink/releases/do
 
 ### 长回答发不出去时会告诉你
 
-回答按段落/句子边界分条发送，**每一段独立重试**（0.8s / 2s / 5s）；每轮最多 12 条 / 3000 字，超出部分转 `.md` 文件。如果某段最终还是失败，你会收到一句明确说明，而不是"看到前半段、后半段永远不来"。
+回答按段落/句子边界分条发送，**每个 assistant 步骤完成时立即补发该步骤剩余部分**（短过程句不再等阈值）；**每一段独立重试**（0.8s / 2s / 5s）；每轮最多 12 条 / 3000 字，超出部分转 `.md` 文件。如果某段最终还是失败，你会收到一句明确说明，而不是"看到前半段、后半段永远不来"。
 
 ## 与飞书的差异
 
@@ -187,6 +187,7 @@ accounts:
 
 - [x] **多账号**（issue #1）：一个实例绑定多个微信 bot，每个 bot 独立状态文件、会话与子工作区（已实现，见上）。iLink 协议本身支持多 Bot（同类项目 [openilink-hub](https://github.com/openilink/openilink-hub) 已做「多 Bot 管理」），难点是把 provider 单例、状态文件与 cursor 改成按账号隔离。
 - [x] **答案分段实时推送**（issue #3）：正文随回合按段落/句子边界分条发出，不再等整轮结束。
+- [x] **过程消息即时推送**（issue #4）：每个 assistant 步骤完成时立即发出该步骤剩余部分，短过程句不再等 24 字阈值。
 - **多账号尚未实机验证**：目前只有单元/回归测试，没有用两个真实微信号走过完整链路；真机问题请提到 issue #1。
 - [ ] **多联系人分会话**：同一个 bot 下按发送者隔离会话；现在所有入站共用一个会话。
 - [x] 单 bot 接入（当前版本）。

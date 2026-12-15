@@ -1012,6 +1012,22 @@ export function createWechatProvider(config = {}, deps = {}) {
         await runActions(stream, stream.engine.push(text))
         return { ok: true }
       },
+      /**
+       * A finished assistant step (between tool calls) is a complete message. The
+       * streaming thresholds would hold a short note until the final answer, so the
+       * framework calls this hook at `assistant/message` (issue #4).
+       */
+      async step({ cardId, text }) {
+        const stream = streams.get(cardId)
+        if (!stream) return { ok: false }
+        const value = String(text ?? '')
+        if (value) {
+          stream.lastText = value
+          lastContentByCard.set(cardId, value)
+        }
+        await runActions(stream, stream.engine.flushStep(stream.lastText))
+        return { ok: true }
+      },
       async close({ cardId, summary }) {
         const stream = streams.get(cardId)
         if (!stream) return { ok: false }

@@ -237,6 +237,35 @@ export function createTextStream({ limits = TEXT_STREAM_LIMITS, now = () => Date
     return actions
   }
 
+  /**
+   * A completed assistant step: flush what is still pending now, without waiting
+   * for the paragraph/sentence thresholds (issue #4).
+   *
+   * A short process note between two tool calls ("我来确认升级后的实际状态。") is
+   * a complete message, not the prefix of the final answer. Holding it until the
+   * 24-char first-slice threshold or the next paragraph boundary hid it for the
+   * whole tool run. The stream stays open: `finish` and later pushes continue
+   * from `emitted`, and the per-turn budget still applies.
+   */
+  const flushStep = (content) => {
+    const actions = []
+    if (state.done) return actions
+    const text = String(content ?? '')
+    if (!text || text.length <= state.emitted) return actions
+    while (state.answerMessages < limits.maxAnswerMessages) {
+      const pending = text.slice(state.emitted)
+      if (!pending) break
+      const segment = takeSegment(pending, { final: true, first: state.emitted === 0, limits })
+      if (!segment) break
+      if (state.charsSent + segment.length > limits.maxChatChars) break
+      actions.push({ kind: 'send', tag: 'answer', text: toWechatText(segment) })
+      state.emitted += segment.length
+      state.charsSent += segment.length
+      state.answerMessages += 1
+    }
+    return actions
+  }
+
   const finish = (content) => {
     const actions = []
     if (state.done) return actions
@@ -271,6 +300,7 @@ export function createTextStream({ limits = TEXT_STREAM_LIMITS, now = () => Date
   return {
     begin,
     push,
+    flushStep,
     finish,
     state: () => ({
       emitted: state.emitted,
