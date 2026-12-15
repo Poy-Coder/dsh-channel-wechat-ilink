@@ -115,9 +115,13 @@ export const Config = z.object({
     label: z.string().default(''),
     accountId: z.string().default(''),
     botToken: z.string().default(''),
+    appId: z.string().default(''),
+    appSecret: z.string().default(''),
+    region: z.string().default(''),
+    defaultChatId: z.string().default(''),
     allowedUsers: z.array(z.string()).default([]),
   })).default([])
-    .description('WeChat 多账号：每个条目一个 bot。每个账号独立状态文件、独立会话，并在 workspacePath 下单独建子工作区。留空保持单账号行为。'),
+    .description('多账号：微信条目填 accountId/botToken（botToken 也可在 wechat-accounts.json），飞书条目填 appId/appSecret。每个账号独立状态文件、独立会话，并在 workspacePath 下单独建子工作区。留空保持单账号行为。'),
   baseUrl: z.string().default('').description('Transport base URL override (iLink API host for WeChat); empty uses the provider default.'),
   defaultChatId: z.string().default('').description('Destination used when a tool call omits receiveId.'),
   logFile: z.string().default('').description('Inbound diagnostics log path.'),
@@ -333,7 +337,7 @@ function disposeAgentStreams() {
 
 
 function replyTargetOf(config, sessionId) {
-  return CHAT_MEMORY.get(sessionId) || provider().settings().defaultChatId
+  return CHAT_MEMORY.get(sessionId) || provider().settings(config.accountId).defaultChatId
 }
 
 /** Remember where a session came from, in memory and in the channel state file. */
@@ -491,7 +495,7 @@ async function sendNativeAnswer(ctx, config, record, text) {
   let delivered = 0
   for (const post of splitForPost(trimmed)) {
     try {
-      const sent = await provider().sendRichText({ chatId, post })
+      const sent = await provider().sendRichText({ chatId, post, accountId: config.accountId })
       delivered += 1
       logInbound(config, {
         event: 'answer', result: 'sent', sessionId: record.sessionId, turn: record.turn,
@@ -505,7 +509,7 @@ async function sendNativeAnswer(ctx, config, record, text) {
       // One fallback, and only for a part that never landed: plain text is worse
       // than a rich message but far better than silence.
       try {
-        await provider().sendText({ chatId, text: plainTextFromMarkdown(trimmed) })
+        await provider().sendText({ chatId, text: plainTextFromMarkdown(trimmed), accountId: config.accountId })
         delivered += 1
       } catch (fallbackError) {
         warnTo(ctx, `native answer failed: ${errorText(fallbackError)}`)
@@ -561,8 +565,8 @@ async function ensureCard(record, ctx, config) {
   const text = replyText(record)
   record.cardCreating = (async () => {
     const attempt = async () => {
-      const cardId = await provider().card.create({ text, summary: summaryOf(text) })
-      const messageId = await provider().card.attach({ chatId, cardId })
+      const cardId = await provider().card.create({ text, summary: summaryOf(text), accountId: config.accountId })
+      const messageId = await provider().card.attach({ chatId, cardId, accountId: config.accountId })
       return { cardId, messageId }
     }
     try {
@@ -795,8 +799,8 @@ async function flushCard(record, ctx, config) {
  */
 async function postAnswerBelow(ctx, config, chatId, record, text) {
   try {
-    const cardId = await provider().card.create({ text, summary: summaryOf(text) })
-    await provider().card.attach({ chatId, cardId })
+    const cardId = await provider().card.create({ text, summary: summaryOf(text), accountId: config.accountId })
+    await provider().card.attach({ chatId, cardId, accountId: config.accountId })
     // This card is born complete, so its footer never claims to be waiting.
     try {
       await provider().card.update({
@@ -1300,7 +1304,7 @@ async function cotDrain(run) {
   while (run.pending.length > 0) {
     const batch = run.pending.splice(0, COT_BATCH)
     try {
-      await provider().cotWrite({ cotId: handle.cotId, messageId: handle.messageId, events: batch })
+      await provider().cotWrite({ cotId: handle.cotId, messageId: handle.messageId, events: batch, accountId: run.config?.accountId })
     } catch (error) {
       run.pending.length = 0
       logInbound(run.config ?? {}, {
@@ -1330,7 +1334,7 @@ export function ensureCotRun(ctx, config, sessionId, turn) {
     opening: (async () => {
       if (!chatId) return undefined
       try {
-        const handle = await provider().cotCreate({ chatId, hidden: config.thinkingHidden === true })
+        const handle = await provider().cotCreate({ chatId, hidden: config.thinkingHidden === true, accountId: config.accountId })
         logInbound(config, {
           event: 'cot', result: 'opened', sessionId, turn, cotId: handle.cotId, messageId: handle.messageId,
         })
@@ -1427,8 +1431,15 @@ const sendMessageTool = (config) => ({
     },
   },
   async execute(args, exec) {
-    const target = requireReadiness(await provider().settingsAsync(), args)
-    return await provider().sendText({ chatId: target.receiveId, text: String(args.text) }, exec?.signal)
+    const accountId = accountIdForExec(config, exec)
+    const sessionId = String(exec?.agent?.session?.id ?? exec?.agent?.id ?? '').trim()
+    let settings = await provider().settingsAsync(accountId)
+    if (!settings?.defaultChatId) {
+      const remembered = chatOfSession(config, sessionId)
+      if (remembered) settings = { ...settings, defaultChatId: remembered }
+    }
+    const target = requireReadiness(settings, args)
+    return await provider().sendText({ chatId: target.receiveId, text: String(args.text), accountId }, exec?.signal)
   },
 })
 
@@ -1479,9 +1490,16 @@ const sendFileTool = (config) => ({
     },
   },
   async execute(args, exec) {
-    const target = requireReadiness(await provider().settingsAsync(), args)
+    const accountId = accountIdForExec(config, exec)
+    const sessionId = String(exec?.agent?.session?.id ?? exec?.agent?.id ?? '').trim()
+    let settings = await provider().settingsAsync(accountId)
+    if (!settings?.defaultChatId) {
+      const remembered = chatOfSession(config, sessionId)
+      if (remembered) settings = { ...settings, defaultChatId: remembered }
+    }
+    const target = requireReadiness(settings, args)
     return await provider().sendAttachment(
-      { chatId: target.receiveId, path: args.path, name: args.name },
+      { chatId: target.receiveId, path: args.path, name: args.name, accountId },
       exec?.signal,
     )
   },
@@ -1602,8 +1620,12 @@ const statusTool = (config) => ({
     },
   },
   async execute(_args, exec) {
+    const accountId = accountIdForExec(config, exec)
+    const account = channelAccounts(config)
+      .find((item) => item.id === accountId || item.accountId === accountId || item.appId === accountId)
+    const scopeConfig = account ? configForAccount(config, account) : config
     const inbound = inboundSnapshot()
-    const result = await provider().checkStatus(exec?.signal)
+    const result = await provider().checkStatus(exec?.signal, accountId)
     const state = {
       ...result,
       autoReply: config.autoReply !== false,
@@ -1615,8 +1637,9 @@ const statusTool = (config) => ({
       inboundTransport: String(inbound.transport ?? ''),
       inboundError: String(inbound.error ?? ''),
       lastInboundAt: Number(inbound.lastInboundAt ?? 0),
-      sessionId: String(currentSessionId(config) ?? ''),
-      workspacePath: workspacePathFor(config),
+      sessionId: String(currentSessionId(scopeConfig) ?? ''),
+      workspacePath: workspacePathFor(scopeConfig),
+      ...(account ? { account: account.label || account.id } : {}),
       provider: provider().id,
       streamFrames: streamStats().frames,
       streamWatchers: streamStats().watchers,
@@ -2122,7 +2145,7 @@ async function mirrorUserMessage(config, sessionId, text, surface = '桌面端')
   if (!body) return
   const clipped = body.length > 2000 ? `${body.slice(0, 2000)}…` : body
   try {
-    await provider().sendText({ chatId, text: `来自${surface}：${clipped}` })
+    await provider().sendText({ chatId, text: `来自${surface}：${clipped}`, accountId: config.accountId })
     logInbound(config, { event: 'mirror', result: 'sent', sessionId, chatId })
   } catch (error) {
     logInbound(config, { event: 'mirror', result: 'failed', sessionId, reason: errorText(error) })
@@ -2170,7 +2193,7 @@ async function notifyProblem(config, { key, title, detail, chatId, minIntervalMs
   if (now - (problemNoticedAt.get(key) ?? 0) < floor) return false
   let target = String(chatId ?? '').trim()
   if (!target) {
-    try { target = String(provider().settings().defaultChatId ?? '').trim() } catch { target = '' }
+    try { target = String(provider().settings(config.accountId).defaultChatId ?? '').trim() } catch { target = '' }
   }
   if (!target) return false
   if (!proactiveAllowed(target)) {
@@ -2182,7 +2205,7 @@ async function notifyProblem(config, { key, title, detail, chatId, minIntervalMs
   if (detail) lines.push(String(detail).trim())
   lines.push(`日志：${inboundLogPath(config)}`)
   try {
-    await provider().sendText({ chatId: target, text: lines.join('\n') })
+    await provider().sendText({ chatId: target, text: lines.join('\n'), accountId: config.accountId })
     logInbound(config, { event: 'problem', result: 'notified', key })
     return true
   } catch (error) {
@@ -2281,7 +2304,7 @@ async function announceReady(config) {
   readyAnnounced = true
   if (config?.readyNotice === false) return
   try {
-    const chatId = String(provider().settings().defaultChatId ?? '').trim()
+    const chatId = String(provider().settings(config.accountId).defaultChatId ?? '').trim()
     if (!chatId) return
     if (!proactiveAllowed(chatId)) {
       logInbound(config, { event: 'channel', result: 'ready-notice-deferred', level: 'info', reason: 'no inbound conversation yet' })
@@ -2309,6 +2332,7 @@ async function announceReady(config) {
     const session = currentSessionId(config)
     await provider().sendText({
       chatId,
+      accountId: config.accountId,
       text: `✅ ${channelProfile(config).label}通道已就绪\n插件 ${PLUGIN_MANIFEST.name ?? 'dsh-channel'} v${PLUGIN_VERSION || '(unknown)'}`
         + ` · DSH ${dshRuntimeVersion() || '(unknown)'}\n`
         + `入站长连接正常，当前会话=${session || '按消息新建'}`,
@@ -2572,7 +2596,7 @@ export function accountDirName(value) {
  *
  * Empty `accounts` means the legacy single-account setup: the provider resolves
  * its own credentials and every path/state file stays exactly as before.
- * @returns {Array<{id: string, label: string, accountId: string, botToken: string}>}
+ * @returns {Array<{id: string, label: string, accountId: string, botToken: string, appId: string, appSecret: string, region: string, defaultChatId: string}>}
  */
 export function channelAccounts(config) {
   const raw = Array.isArray(config?.accounts) ? config.accounts : []
@@ -2582,12 +2606,24 @@ export function channelAccounts(config) {
     if (!entry || typeof entry !== 'object') continue
     const accountId = String(entry.accountId ?? '').trim()
     const botToken = String(entry.botToken ?? '').trim()
-    if (!accountId && !botToken) continue
-    const id = accountKey(String(entry.id ?? '').trim() || accountId || `account-${index + 1}`)
+    const appId = String(entry.appId ?? '').trim()
+    const appSecret = String(entry.appSecret ?? '').trim()
+    if (!accountId && !botToken && !appId && !appSecret) continue
+    const id = accountKey(String(entry.id ?? '').trim() || accountId || appId || `account-${index + 1}`)
     if (seen.has(id)) continue
     seen.add(id)
     const allowedUsers = Array.isArray(entry.allowedUsers) ? entry.allowedUsers.map((value) => String(value).trim()).filter(Boolean) : []
-    out.push({ id, label: String(entry.label ?? '').trim() || id, accountId, botToken, allowedUsers })
+    out.push({
+      id,
+      label: String(entry.label ?? '').trim() || id,
+      accountId,
+      botToken,
+      appId,
+      appSecret,
+      region: String(entry.region ?? '').trim(),
+      defaultChatId: String(entry.defaultChatId ?? '').trim(),
+      allowedUsers,
+    })
   }
   return out
 }
@@ -2605,8 +2641,17 @@ export function configForAccount(config, account) {
   const stateFile = channelStatePath(config).replace(/\.json$/i, '') + `.${account.id}.json`
   return {
     ...config,
-    accountId: account.accountId,
+    accountId: account.accountId || account.id,
     botToken: account.botToken,
+    ...(account.appId ? { appId: account.appId } : {}),
+    ...(account.appSecret ? { appSecret: account.appSecret } : {}),
+    ...(account.region ? { region: account.region } : {}),
+    // Do not inherit the single-account chat either: a second app posting into
+    // the first app's chat (or a stale default) is worse than no default at all.
+    defaultChatId: account.defaultChatId,
+    // Multi-account never inherits the single-account session: each state file
+    // owns its own session, or creates one on the first message (sessionMode).
+    sessionId: '',
     stateFile,
     workspacePath: dir,
     cwd: dir,
@@ -2701,7 +2746,7 @@ function bindOwnerFromCredentials(config) {
   try {
     const state = readChannelState(config)
     if (String(state.owner?.openId ?? '').trim()) return
-    const settings = provider()?.settings?.()
+    const settings = provider()?.settings?.(config.accountId)
     const ownerId = String(settings?.userId ?? '').trim()
     if (!ownerId) return
     writeChannelState(config, { owner: { openId: ownerId, at: Date.now(), source: 'login' } })
@@ -2729,7 +2774,14 @@ function writeChannelState(config, patch) {
  * normal operation here, and warning about it would be noise.
  */
 function runtimeMarkerPath(config) {
-  try { return join(dirname(channelStatePath(config)), `${channelProfile(config).fileSlug}-channel-runtime.json`) } catch { return '' }
+  try {
+    const state = channelStatePath(config)
+    const base = state.replace(/\.json$/i, '')
+    // Per-account state files look like `<...>-state.<id>.json`; keep the runtime
+    // marker next to its own account so one account cannot mark another clean.
+    const tail = /-state(\.[^.]+)$/.exec(base)?.[1] ?? ''
+    return join(dirname(state), `${channelProfile(config).fileSlug}-channel-runtime${tail}.json`)
+  } catch { return '' }
 }
 
 export function readRuntimeMarker(config) {
@@ -2773,6 +2825,36 @@ export function failureTextOf(reason) {
 function currentSessionId(config) {
   return String(readChannelState(config).sessionId ?? '').trim()
     || String(config.sessionId ?? '').trim()
+}
+
+/**
+ * Which multi-account entry owns the session an agent tool call runs in.
+ *
+ * Agent tools are registered once per row, not per account; the session→account
+ * mapping in the state files is what tells a tool which bot it should send
+ * through. '' keeps the single-account path untouched.
+ */
+function accountIdForExec(config, exec) {
+  const sessionId = String(exec?.agent?.session?.id ?? exec?.agent?.id ?? '').trim()
+  if (!sessionId) return ''
+  for (const account of channelAccounts(config)) {
+    if (currentSessionId(configForAccount(config, account)) === sessionId) return account.id
+  }
+  return ''
+}
+
+/** Chat remembered for one session, looked up across every account's state file. */
+function chatOfSession(config, sessionId) {
+  if (!sessionId) return ''
+  const remembered = CHAT_MEMORY.get(sessionId)
+  if (remembered) return remembered
+  for (const account of channelAccounts(config)) {
+    try {
+      const hit = String(readChannelState(configForAccount(config, account))?.chats?.[sessionId]?.chatId ?? '').trim()
+      if (hit) return hit
+    } catch { /* best effort */ }
+  }
+  return ''
 }
 
 /** Send one plain-text message through the provider (used for `/new` confirmation). */
@@ -3070,7 +3152,7 @@ export async function stopTurn(ctx, config) {
 
 /** Human-readable channel state for `/status`. */
 export async function statusText(ctx, config, chatId) {
-  const settings = await provider().settingsAsync()
+  const settings = await provider().settingsAsync(config.accountId)
   const sessionId = currentSessionId(config)
   const inbound = inboundSnapshot()
   const agent = sessionId ? ctx?.agents?.get?.(sessionId) : undefined
@@ -3339,7 +3421,7 @@ export async function handleInboundEvent(ctx, config, data, seen) {
       const saved = []
       for (const key of imageKeys.slice(0, 4)) {
         try {
-          saved.push(await provider().downloadImage({ messageId, imageKey: key }))
+          saved.push(await provider().downloadImage({ messageId, imageKey: key, accountId: config.accountId }))
         } catch (error) {
           log({ event: 'inbound', result: 'image-error', reason: errorText(error), senderId, chatId })
         }
@@ -3362,7 +3444,7 @@ export async function handleInboundEvent(ctx, config, data, seen) {
       for (const file of inboundFiles.slice(0, 4)) {
         try {
           savedFiles.push(await provider().downloadFile({
-            messageId, fileKey: file.fileKey, fileName: file.fileName,
+            messageId, fileKey: file.fileKey, fileName: file.fileName, accountId: config.accountId,
           }))
         } catch (error) {
           log({ event: 'inbound', result: 'file-error', reason: errorText(error), senderId, chatId })
@@ -3512,10 +3594,10 @@ export async function handleInboundEvent(ctx, config, data, seen) {
     rememberChat(config, sessionId, { chatId, senderId })
     // Acknowledge on the user's own message: the cheapest "I got it" there is.
     if (config.reactions !== false && inbound.messageId) {
-      void provider().addReaction({ messageId: inbound.messageId })
+      void provider().addReaction({ messageId: inbound.messageId, accountId: config.accountId })
         .then((reactionId) => {
           if (reactionId) {
-            ackReactions.set(sessionId, { messageId: inbound.messageId, reactionId })
+            ackReactions.set(sessionId, { messageId: inbound.messageId, reactionId, accountId: config.accountId })
             log({ event: 'reaction', result: 'added', messageId: inbound.messageId })
           }
         })
@@ -4004,7 +4086,7 @@ function questionChatOf(config, sessionId) {
   if (bound) return bound
   const pinned = String(config.sessionId ?? '').trim()
   if (pinned && pinned === sessionId) {
-    try { return String(provider().settings().defaultChatId ?? '') } catch { return '' }
+    try { return String(provider().settings(config.accountId).defaultChatId ?? '') } catch { return '' }
   }
   return ''
 }
@@ -4195,8 +4277,8 @@ async function sendQuestionCard(ctx, config, pending) {
       title: total > 1 ? `第 ${step + 1}/${total} 题` : undefined,
       note: total > 1 ? `第 ${step + 1}/${total} 题 · 等待你的回答…` : '等待你的回答…',
     })
-    const cardId = await provider().card.createRaw({ card })
-    const messageId = await provider().card.attach({ chatId: pending.chatId, cardId })
+    const cardId = await provider().card.createRaw({ card, accountId: config.accountId })
+    const messageId = await provider().card.attach({ chatId: pending.chatId, cardId, accountId: config.accountId })
     pending.cardId = cardId
     pending.messageId = messageId
     markQuestionAsked(pending.sessionId)
@@ -4215,7 +4297,7 @@ async function sendQuestionCard(ctx, config, pending) {
     })
   }
   try {
-    await provider().sendText({ chatId: pending.chatId, text: questionText([question]) })
+    await provider().sendText({ chatId: pending.chatId, text: questionText([question]), accountId: config.accountId })
     logInbound(config, {
       event: 'question', result: 'text-sent', sessionId: pending.sessionId,
       callId: pending.callId, chatId: pending.chatId,
@@ -4348,8 +4430,8 @@ export async function answerApproval(ctx, config, request, next) {
 
   try {
     const card = approvalCardJson({ toolName, reason })
-    const cardId = await provider().card.createRaw({ card })
-    const messageId = await provider().card.attach({ chatId, cardId })
+    const cardId = await provider().card.createRaw({ card, accountId: config.accountId })
+    const messageId = await provider().card.attach({ chatId, cardId, accountId: config.accountId })
     pending.cardId = cardId
     pending.messageId = messageId
     pending.sequence = 1
@@ -4806,7 +4888,7 @@ function startInboundForAccount(ctx, config, account) {
         // back to it is what makes the catch-up run at all.
         let chatId = String(config.defaultChatId ?? '').trim()
         if (!chatId) {
-          try { chatId = String((await provider().settingsAsync())?.defaultChatId ?? '').trim() } catch { /* best effort */ }
+          try { chatId = String((await provider().settingsAsync(config.accountId))?.defaultChatId ?? '').trim() } catch { /* best effort */ }
         }
         if (!chatId) {
           logInbound(config, { event: 'reconcile', result: 'skipped', reason: 'no chat id' })
@@ -4889,7 +4971,7 @@ function startInboundForAccount(ctx, config, account) {
       }
       void (async () => {
         const cleanup = await provider().connect({
-          accountId: account?.accountId,
+          accountId: account?.accountId || account?.id,
           onEvent: async (data) => {
             try {
               await handleInboundEvent(scoped, config, data, seen)

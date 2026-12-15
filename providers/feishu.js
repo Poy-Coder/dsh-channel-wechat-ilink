@@ -779,11 +779,66 @@ export function normalizeCardAction(data) {
  */
 export function createFeishuProvider(config = {}, deps = {}) {
   const log = typeof deps.log === 'function' ? deps.log : () => {}
-  const settings = () => resolveSettings(config)
-  const settingsAsync = () => resolveSettingsWithCredentials(config, deps.credentials)
-  const token = async (signal) => {
-    const resolved = await settingsAsync()
+  // One provider serves every account in the row. Inbound connections, chats,
+  // cards and messages remember which account they belong to so later writes can
+  // pick the right Feishu app credentials without every caller threading one.
+  const accounts = Array.isArray(config?.accounts) ? config.accounts : []
+  const chatAccounts = new Map()
+  const cardAccounts = new Map()
+  const messageAccounts = new Map()
+  const cotAccounts = new Map()
+  const remember = (map, key, accountId) => {
+    const name = String(key ?? '').trim()
+    const account = String(accountId ?? '').trim()
+    if (!name || !account) return
+    map.set(name, account)
+    // Routing hints only; keep a long-lived process from growing them without bound.
+    if (map.size > 2000) map.delete(map.keys().next().value)
+  }
+  const accountEntry = (accountId) => {
+    const wanted = String(accountId ?? '').trim()
+    if (!wanted) return undefined
+    return accounts.find((item) => item && (
+      String(item.id ?? '') === wanted
+      || String(item.accountId ?? '') === wanted
+      || String(item.appId ?? '') === wanted
+    ))
+  }
+  /**
+   * Settings for one account entry.
+   *
+   * An account owns its Feishu app identity: mixing in the single-account
+   * credentials file would pair one app's id with another app's secret or chat.
+   */
+  const accountSettings = (accountId) => {
+    const entry = accountEntry(accountId)
+    if (!entry) return resolveSettings(config)
+    const region = firstNonEmpty(entry.region, config.region, 'feishu').toLowerCase()
+    return {
+      appId: firstNonEmpty(entry.appId),
+      appSecret: firstNonEmpty(entry.appSecret),
+      defaultChatId: firstNonEmpty(entry.defaultChatId),
+      region,
+      baseUrl: REGION_BASE[region] ?? REGION_BASE.feishu,
+      credentialSource: 'account',
+    }
+  }
+  const settings = (accountId) => (accountId ? accountSettings(accountId) : resolveSettings(config))
+  const settingsAsync = async (accountId) => {
+    if (accountId && accountEntry(accountId)) return accountSettings(accountId)
+    return resolveSettingsWithCredentials(config, deps.credentials)
+  }
+  const token = async (accountId, signal) => {
+    const resolved = await settingsAsync(accountId)
     return tenantToken(resolved.baseUrl, resolved.appId, resolved.appSecret, signal)
+  }
+  const accountForChat = (chatId, accountId) => {
+    const explicit = String(accountId ?? '').trim()
+    if (explicit) {
+      remember(chatAccounts, chatId, explicit)
+      return explicit
+    }
+    return chatAccounts.get(String(chatId ?? '').trim()) ?? ''
   }
 
   return {
@@ -792,8 +847,8 @@ export function createFeishuProvider(config = {}, deps = {}) {
     settings,
     settingsAsync,
 
-    async checkStatus(signal) {
-      const resolved = await settingsAsync()
+    async checkStatus(signal, accountId) {
+      const resolved = await settingsAsync(accountId)
       const result = {
         configured: Boolean(resolved.appId && resolved.appSecret),
         tokenOk: false,
@@ -822,21 +877,23 @@ export function createFeishuProvider(config = {}, deps = {}) {
      * understands. The long connection is best-effort: this is the source of
      * truth used to catch up after a reconnect.
      */
-    async listRecentMessages({ chatId, sinceMs, limit = 50 }, signal) {
-      const resolved = await settingsAsync()
+    async listRecentMessages({ chatId, sinceMs, limit = 50, accountId }, signal) {
+      const account = accountForChat(chatId, accountId)
+      const resolved = await settingsAsync(account)
       if (!resolved.appId || !resolved.appSecret || !chatId) return []
-      const token = await tenantToken(resolved.baseUrl, resolved.appId, resolved.appSecret, signal)
+      const accessToken = await tenantToken(resolved.baseUrl, resolved.appId, resolved.appSecret, signal)
       const since = Math.max(0, Math.floor((Number(sinceMs) || 0) / 1000))
       const size = Math.min(50, Math.max(1, Number(limit) || 50))
       const url = `${resolved.baseUrl}/open-apis/im/v1/messages?container_id_type=chat`
         + `&container_id=${encodeURIComponent(chatId)}&start_time=${since}`
         + `&sort_type=ByCreateTimeAsc&page_size=${size}`
-      const response = await fetch(url, { headers: { authorization: `Bearer ${token}` }, signal })
+      const response = await fetch(url, { headers: { authorization: `Bearer ${accessToken}` }, signal })
       const payload = await response.json().catch(() => undefined)
       if (!response.ok || (payload?.code ?? 0) !== 0) {
         throw new Error(feishuError(payload, `Feishu list messages failed (HTTP ${response.status})`))
       }
       return (Array.isArray(payload?.data?.items) ? payload.data.items : []).map((item) => ({
+        ...(account ? { __feishuAccountId: account } : {}),
         header: { event_id: `catchup:${item.message_id}` },
         message: {
           message_id: String(item.message_id ?? ''),
@@ -853,86 +910,119 @@ export function createFeishuProvider(config = {}, deps = {}) {
       }))
     },
 
-    async sendText({ chatId, text }, signal) {
-      const resolved = await settingsAsync()
-      return await sendTextMessage(resolved.baseUrl, await token(signal), {
+    async sendText({ chatId, text, accountId }, signal) {
+      const account = accountForChat(chatId, accountId)
+      const resolved = await settingsAsync(account)
+      return await sendTextMessage(resolved.baseUrl, await token(account, signal), {
         receiveId: chatId, receiveIdType: 'chat_id', text,
       }, signal)
     },
 
-    async sendRichText({ chatId, post }, signal) {
-      const resolved = await settingsAsync()
-      return await sendPostMessage(resolved.baseUrl, await token(signal), {
+    async sendRichText({ chatId, post, accountId }, signal) {
+      const account = accountForChat(chatId, accountId)
+      const resolved = await settingsAsync(account)
+      return await sendPostMessage(resolved.baseUrl, await token(account, signal), {
         receiveId: chatId, receiveIdType: 'chat_id', post,
       }, signal)
     },
 
-    async sendAttachment({ chatId, path, name }, signal) {
-      const resolved = await settingsAsync()
+    async sendAttachment({ chatId, path, name, accountId }, signal) {
+      const account = accountForChat(chatId, accountId)
+      const resolved = await settingsAsync(account)
       return await sendAttachment(
         resolved.baseUrl,
-        await token(signal),
+        await token(account, signal),
         { path, name },
         { receiveId: chatId, receiveIdType: 'chat_id' },
         signal,
       )
     },
 
-    parseInbound: parseInboundEvent,
+    parseInbound(payload) {
+      const parsed = parseInboundEvent(payload)
+      const account = String(payload?.__feishuAccountId ?? '').trim()
+      if (account && parsed) {
+        if (parsed.chatId) remember(chatAccounts, parsed.chatId, account)
+        if (parsed.messageId) remember(messageAccounts, parsed.messageId, account)
+      }
+      return parsed
+    },
     normalizeCardAction,
 
-    async downloadImage({ messageId, imageKey }, signal) {
-      const resolved = await settingsAsync()
+    async downloadImage({ messageId, imageKey, accountId }, signal) {
+      const account = String(accountId ?? '').trim() || messageAccounts.get(String(messageId ?? '').trim()) || ''
+      if (account) remember(messageAccounts, messageId, account)
+      const resolved = await settingsAsync(account)
       return await downloadMessageImage(
-        resolved.baseUrl, await token(signal), messageId, imageKey, config, signal,
+        resolved.baseUrl, await token(account, signal), messageId, imageKey, config, signal,
       )
     },
 
-    async downloadFile({ messageId, fileKey, fileName }, signal) {
-      const resolved = await settingsAsync()
+    async downloadFile({ messageId, fileKey, fileName, accountId }, signal) {
+      const account = String(accountId ?? '').trim() || messageAccounts.get(String(messageId ?? '').trim()) || ''
+      if (account) remember(messageAccounts, messageId, account)
+      const resolved = await settingsAsync(account)
       return await downloadMessageFile(
-        resolved.baseUrl, await token(signal), messageId, fileKey, fileName, config, signal,
+        resolved.baseUrl, await token(account, signal), messageId, fileKey, fileName, config, signal,
       )
     },
 
     card: {
-      async create({ text, summary }, signal) {
-        const resolved = await settingsAsync()
-        return await createCard(resolved.baseUrl, await token(signal), { text, summary }, signal)
+      async create({ text, summary, accountId }, signal) {
+        const account = String(accountId ?? '').trim()
+        const resolved = await settingsAsync(account)
+        const cardId = await createCard(resolved.baseUrl, await token(account, signal), { text, summary }, signal)
+        if (account && cardId) remember(cardAccounts, cardId, account)
+        return cardId
       },
-      async createRaw({ card }, signal) {
-        const resolved = await settingsAsync()
-        return await createCardFromJson(resolved.baseUrl, await token(signal), { card }, signal)
+      async createRaw({ card, accountId }, signal) {
+        const account = String(accountId ?? '').trim()
+        const resolved = await settingsAsync(account)
+        const cardId = await createCardFromJson(resolved.baseUrl, await token(account, signal), { card }, signal)
+        if (account && cardId) remember(cardAccounts, cardId, account)
+        return cardId
       },
-      async attach({ chatId, cardId }, signal) {
-        const resolved = await settingsAsync()
-        return await sendCard(resolved.baseUrl, await token(signal), {
+      async attach({ chatId, cardId, accountId }, signal) {
+        const account = String(accountId ?? '').trim()
+          || cardAccounts.get(String(cardId ?? '').trim())
+          || accountForChat(chatId)
+          || ''
+        if (account) {
+          remember(chatAccounts, chatId, account)
+          remember(cardAccounts, cardId, account)
+        }
+        const resolved = await settingsAsync(account)
+        return await sendCard(resolved.baseUrl, await token(account, signal), {
           receiveId: chatId, receiveIdType: 'chat_id', cardId,
         }, signal)
       },
       async update({ cardId, content, sequence, elementId }, signal) {
-        const resolved = await settingsAsync()
-        await updateCardText(resolved.baseUrl, await token(signal), { cardId, content, sequence, elementId }, signal)
+        const account = cardAccounts.get(String(cardId ?? '').trim()) || ''
+        const resolved = await settingsAsync(account)
+        await updateCardText(resolved.baseUrl, await token(account, signal), { cardId, content, sequence, elementId }, signal)
       },
       async close({ cardId, sequence, summary }, signal) {
-        const resolved = await settingsAsync()
-        await closeCard(resolved.baseUrl, await token(signal), { cardId, sequence, summary }, signal)
+        const account = cardAccounts.get(String(cardId ?? '').trim()) || ''
+        const resolved = await settingsAsync(account)
+        await closeCard(resolved.baseUrl, await token(account, signal), { cardId, sequence, summary }, signal)
       },
       async updateRaw({ cardId, card, sequence }, signal) {
-        const resolved = await settingsAsync()
-        await updateCardJson(resolved.baseUrl, await token(signal), { cardId, card, sequence }, signal)
+        const account = cardAccounts.get(String(cardId ?? '').trim()) || ''
+        const resolved = await settingsAsync(account)
+        await updateCardJson(resolved.baseUrl, await token(account, signal), { cardId, card, sequence }, signal)
       },
     },
 
     // --- thinking process (native CoT) -------------------------------------
     // One POST opens the run, PUT appends AG-UI events, RUN_FINISHED closes it.
-    async cotCreate({ chatId, replyTo, hidden = false }, signal) {
-      const resolved = await settingsAsync()
+    async cotCreate({ chatId, replyTo, hidden = false, accountId }, signal) {
+      const account = accountForChat(chatId, accountId)
+      const resolved = await settingsAsync(account)
       const response = await fetch(`${resolved.baseUrl}/open-apis/im/v1/message_cot?receive_id_type=chat_id`, {
         method: 'POST',
         headers: {
           'content-type': 'application/json; charset=utf-8',
-          authorization: `Bearer ${await token(signal)}`,
+          authorization: `Bearer ${await token(account, signal)}`,
         },
         body: JSON.stringify({
           receive_id: chatId,
@@ -949,16 +1039,24 @@ export function createFeishuProvider(config = {}, deps = {}) {
       if (!response.ok || !cotId || !messageId) {
         throw new Error(feishuError(payload, `Feishu CoT create failed (HTTP ${response.status})`))
       }
+      if (account) {
+        remember(cotAccounts, cotId, account)
+        remember(messageAccounts, messageId, account)
+      }
       return { cotId: String(cotId), messageId: String(messageId) }
     },
 
-    async cotWrite({ cotId, messageId, events }, signal) {
-      const resolved = await settingsAsync()
+    async cotWrite({ cotId, messageId, events, accountId }, signal) {
+      const account = String(accountId ?? '').trim()
+        || cotAccounts.get(String(cotId ?? '').trim())
+        || messageAccounts.get(String(messageId ?? '').trim())
+        || ''
+      const resolved = await settingsAsync(account)
       const response = await fetch(`${resolved.baseUrl}/open-apis/im/v1/message_cot`, {
         method: 'PUT',
         headers: {
           'content-type': 'application/json; charset=utf-8',
-          authorization: `Bearer ${await token(signal)}`,
+          authorization: `Bearer ${await token(account, signal)}`,
         },
         body: JSON.stringify({ events, message_id: messageId, cot_id: cotId }),
         signal,
@@ -970,15 +1068,17 @@ export function createFeishuProvider(config = {}, deps = {}) {
     },
 
     // --- reactions ----------------------------------------------------------
-    async addReaction({ messageId, emoji = 'THINKING' }, signal) {
-      const resolved = await settingsAsync()
+    async addReaction({ messageId, emoji = 'THINKING', accountId }, signal) {
+      const account = String(accountId ?? '').trim() || messageAccounts.get(String(messageId ?? '').trim()) || ''
+      if (account) remember(messageAccounts, messageId, account)
+      const resolved = await settingsAsync(account)
       const response = await fetch(
         `${resolved.baseUrl}/open-apis/im/v1/messages/${encodeURIComponent(messageId)}/reactions`,
         {
           method: 'POST',
           headers: {
             'content-type': 'application/json; charset=utf-8',
-            authorization: `Bearer ${await token(signal)}`,
+            authorization: `Bearer ${await token(account, signal)}`,
           },
           body: JSON.stringify({ reaction_type: { emoji_type: emoji } }),
           signal,
@@ -992,13 +1092,14 @@ export function createFeishuProvider(config = {}, deps = {}) {
       return String(reactionId)
     },
 
-    async removeReaction({ messageId, reactionId }, signal) {
-      const resolved = await settingsAsync()
+    async removeReaction({ messageId, reactionId, accountId }, signal) {
+      const account = String(accountId ?? '').trim() || messageAccounts.get(String(messageId ?? '').trim()) || ''
+      const resolved = await settingsAsync(account)
       const response = await fetch(
         `${resolved.baseUrl}/open-apis/im/v1/messages/${encodeURIComponent(messageId)}/reactions/${encodeURIComponent(reactionId)}`,
         {
           method: 'DELETE',
-          headers: { authorization: `Bearer ${await token(signal)}` },
+          headers: { authorization: `Bearer ${await token(account, signal)}` },
           signal,
         },
       )
@@ -1022,8 +1123,9 @@ export function createFeishuProvider(config = {}, deps = {}) {
      * the channel goes deaf forever. Every SDK lifecycle callback is wired to
      * `onState` for the same reason: a silent reconnect is a silent outage.
      */
-    async connect({ onEvent, onState, onCardAction }, signal) {
-      const resolved = await settingsAsync()
+    async connect({ onEvent, onState, onCardAction, accountId }, signal) {
+      const account = String(accountId ?? '').trim()
+      const resolved = await settingsAsync(account)
       if (!resolved.appId || !resolved.appSecret) {
         onState?.({ ready: false, error: 'missing appId/appSecret' })
         return () => {}
@@ -1108,7 +1210,7 @@ export function createFeishuProvider(config = {}, deps = {}) {
           })
           const startedAt = Date.now()
           try {
-            await onEvent(data)
+            await onEvent(account ? { ...data, __feishuAccountId: account } : data)
           } catch (error) {
             log({ event: 'channel', result: 'handler-failed', reason: error instanceof Error ? error.message : String(error) })
           } finally {
@@ -1121,7 +1223,7 @@ export function createFeishuProvider(config = {}, deps = {}) {
         // long connection as message events (no callback URL needed).
         'card.action.trigger': async (data) => {
           try {
-            return await onCardAction?.(data)
+            return await onCardAction?.(account ? { ...data, __feishuAccountId: account } : data)
           } catch (error) {
             log({ event: 'channel', result: 'card-handler-failed', reason: error instanceof Error ? error.message : String(error) })
             return undefined

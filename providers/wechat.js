@@ -698,8 +698,8 @@ export function createWechatProvider(config = {}, deps = {}) {
    * framework treats WeChat as lacking native answers and silently drops every
    * step, so `answerMode: native` could never deliver anything.
    */
-  async function sendRichText({ chatId, post }) {
-    return await sendText({ chatId, text: postToPlainText(post) })
+  async function sendRichText({ chatId, post, accountId }) {
+    return await sendText({ chatId, text: postToPlainText(post), accountId })
   }
 
   /**
@@ -779,7 +779,8 @@ export function createWechatProvider(config = {}, deps = {}) {
     await sendStreaming(stream, text, final)
   }
 
-  async function sendAttachment({ chatId, path, name }) {
+  async function sendAttachment({ chatId, path, name, accountId }) {
+    if (accountId && chatId) chatAccounts.set(String(chatId), String(accountId))
     const plain = readFileSync(path)
     const ext = extname(name ?? path).toLowerCase()
     const isImage = ['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp'].includes(ext)
@@ -796,7 +797,7 @@ export function createWechatProvider(config = {}, deps = {}) {
     const item = isImage
       ? { type: ITEM_IMAGE, image_item: { media, mid_size: uploaded.cipherSize } }
       : { type: ITEM_FILE, file_item: { media, file_name: uploaded.fileName, len: String(uploaded.size) } }
-    const messageId = await sendMessage(chatId, [item])
+    const messageId = await sendMessage(chatId, [item], { accountId })
     return { ok: true, kind: isImage ? 'image' : 'file', key: uploaded.filekey, messageId, bytes: uploaded.size, chatId }
   }
 
@@ -807,11 +808,11 @@ export function createWechatProvider(config = {}, deps = {}) {
     freeTextAnswers: true,
     credentialsFilePath: wechatCredentialsFilePath,
 
-    settings: () => settingsOf(),
-    async settingsAsync() { return settingsOf() },
+    settings: (accountId) => accountSettings(accountId),
+    async settingsAsync(accountId) { return accountSettings(accountId) },
 
-    async checkStatus() {
-      const settings = settingsOf()
+    async checkStatus(signal, accountId) {
+      const settings = accountSettings(accountId)
       if (!settings.configured) {
         return { configured: false, tokenOk: false, defaultChatId: '', baseUrl: settings.baseUrl, error: '缺少 botToken/accountId' }
       }
