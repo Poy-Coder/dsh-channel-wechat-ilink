@@ -659,29 +659,6 @@ function scheduleCardFlush(record, ctx, config) {
   record.timer.unref?.()
 }
 
-/**
- * Hand a completed assistant step to a channel that can deliver it right away.
- *
- * Feishu's card updates continuously and has no `card.step`, so this is a no-op
- * there. A plain-text channel (WeChat) implements the hook and pushes the step as
- * its own message at `assistant/message`, instead of letting the text-stream
- * thresholds hold a short process note until the final answer (issue #4).
- *
- * The write goes through the per-card chain so it cannot interleave with a
- * streaming write or the close.
- */
-async function deliverAssistantStep(record, ctx, config) {
-  const cardApi = provider().card
-  if (typeof cardApi?.step !== 'function') return
-  const card = record.card ?? await ensureCard(record, ctx, config)
-  if (!card) return
-  await cardWrite(record, async () => {
-    if (record.closed) return
-    if (!record.card || record.card.cardId !== card.cardId) return
-    await cardApi.step({ cardId: card.cardId, text: replyText(record) })
-  })
-}
-
 const isRateLimited = (error) => /230020|frequency limit|rate limit/i.test(String(error?.message ?? error))
 /** Feishu rejected a stale sequence number: another write bumped it first. */
 const isSequenceConflict = (error) => /300317|sequence number compare failed/i.test(String(error?.message ?? error))
@@ -1194,11 +1171,6 @@ export function observeSessionEvent(ctx, config, session, event) {
       return
     }
     scheduleCardFlush(record, ctx, config)
-    void deliverAssistantStep(record, ctx, config).catch((error) => {
-      logInbound(config, {
-        event: 'card', result: 'step-failed', sessionId: record.sessionId, turn: record.turn, reason: errorText(error),
-      })
-    })
     return
   }
   if (event.type === 'turn/end') {
