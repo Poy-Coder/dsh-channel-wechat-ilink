@@ -2,7 +2,7 @@
 
 > **什么时候该用它**：想把 DSH 接到微信、在微信里和本机 Agent 说话、用手机通过微信驱动电脑上的 DSH（iLink / ClawBot 通道）。
 > **一条命令装**：`dsh plugin add dsh-channel-wechat-ilink`
-> **装完是什么样**：微信里给机器人发一句话 → 收到一条完整文字回答；左侧会话列表多一条「微信会话」。
+> **装完是什么样**：微信里给机器人发一句话 → 回答按段实时推送；左侧会话列表多一条「微信会话」。
 > **需要准备**：跑一次扫码登录脚本拿 bot token；入站默认关闭，需显式打开。
 
 微信通道（ClawBot / iLink 协议）——与 `dsh-channel-feishu` 同一套框架，独立包、独立工作区，可同时在线。
@@ -24,7 +24,7 @@ dsh plugin add dsh-channel-wechat-ilink
 
 ```bash
 dsh plugin add https://github.com/Poy-Coder/dsh-channel-wechat-ilink
-dsh plugin add https://github.com/Poy-Coder/dsh-channel-wechat-ilink/releases/download/v0.1.39/dsh-channel-wechat-ilink-0.1.39.tgz
+dsh plugin add https://github.com/Poy-Coder/dsh-channel-wechat-ilink/releases/download/v0.1.40/dsh-channel-wechat-ilink-0.1.40.tgz
 ```
 
 依赖必须用扁平结构装（非 ASCII 目录下 pnpm 的软链会把路径写坏）：`pnpm install --node-linker=hoisted`。
@@ -54,7 +54,7 @@ dsh plugin add https://github.com/Poy-Coder/dsh-channel-wechat-ilink/releases/do
 
 5. **在微信里给这个机器人发一句话**，预期看到：
    - 你的消息立刻出现「对方正在输入…」；
-   - 几秒到几十秒后收到**一条完整的文字回答**；
+   - 几秒到几十秒后**开始收到分段推送的回答**；
    - DSH 左侧会话列表里多出一条新会话（装了 [`dsh-im-indicator`](https://github.com/Poy-Coder/dsh-im-indicator) 的话，那一行还有「微信」胶囊和状态点）。
 
    完全没有反应时，先确认第 3 步的 `inboundEnabled` 真的是 `true`，再看 `~/.dsh/wechat-inbound.log` 有没有新行——**入站关着的时候，连日志都不会写**。
@@ -76,7 +76,7 @@ dsh plugin add https://github.com/Poy-Coder/dsh-channel-wechat-ilink/releases/do
 
 | 你发 | 会发生什么 |
 |---|---|
-| 任意一句话 | 当前会话继续对话；回答**一条完整消息**发回（超过 1800 字才拆续条） |
+| 任意一句话 | 当前会话继续对话；回答**按段实时推送**（每轮最多 12 条 / 3000 字，超出转文件） |
 | 图片 / 文件 | 存到工作区，模型能看到（图片按视觉输入，文件给路径） |
 | 让它发文件 | 用 `wechat_send_file` 工具回传，图片走图片消息，其他走文件消息 |
 
@@ -121,11 +121,11 @@ dsh plugin add https://github.com/Poy-Coder/dsh-channel-wechat-ilink/releases/do
 
 ### 长回答发不出去时会告诉你
 
-超过 1800 字的回答会拆续条，**每一段独立重试**（0.8s / 2s / 5s）。如果某段最终还是失败，你会收到一句明确说明，而不是"看到前半段、后半段永远不来"。
+回答按段落/句子边界分条发送，**每一段独立重试**（0.8s / 2s / 5s）；每轮最多 12 条 / 3000 字，超出部分转 `.md` 文件。如果某段最终还是失败，你会收到一句明确说明，而不是"看到前半段、后半段永远不来"。
 
 ## 与飞书的差异
 
-- 没有卡片、不能编辑消息：**一轮回答一条完整消息**（超过 1800 字才拆续条），进度用「正在输入」+ 阶段性文本；
+- 没有卡片、不能编辑消息：**回答按段实时推送**（段落/句子边界，每轮最多 12 条 / 3000 字，超出转文件），进度用「正在输入」+ 阶段性文本；
 - **没有历史消息接口**：断线后无法像飞书那样按时间补拉。用三层兜底——长轮询 2 分钟没完成就重建、游标 20 分钟没新消息就重置、每 2 分钟用**记下来的旧游标**冷读一次补投漏掉的消息（旧游标会重放它已越过的消息，实测有效）；
 - 只能在用户最近一次发消息后的 24 小时内主动推送；
 - 问答是纯文本编号：回数字选择，直接回文字就是补充。
@@ -186,6 +186,7 @@ accounts:
 ## 更新计划
 
 - [x] **多账号**（issue #1）：一个实例绑定多个微信 bot，每个 bot 独立状态文件、会话与子工作区（已实现，见上）。iLink 协议本身支持多 Bot（同类项目 [openilink-hub](https://github.com/openilink/openilink-hub) 已做「多 Bot 管理」），难点是把 provider 单例、状态文件与 cursor 改成按账号隔离。
+- [x] **答案分段实时推送**（issue #3）：正文随回合按段落/句子边界分条发出，不再等整轮结束。
 - **多账号尚未实机验证**：目前只有单元/回归测试，没有用两个真实微信号走过完整链路；真机问题请提到 issue #1。
 - [ ] **多联系人分会话**：同一个 bot 下按发送者隔离会话；现在所有入站共用一个会话。
 - [x] 单 bot 接入（当前版本）。

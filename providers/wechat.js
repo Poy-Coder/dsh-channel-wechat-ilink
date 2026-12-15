@@ -13,9 +13,9 @@
  *     padding, so decryption runs with `setAutoPadding(false)`
  *
  * There is no editable message and no card, so `card.*` is implemented on top of
- * `text-stream.js`: a turn is delivered as ONE plain-text message (progress notes
- * while it runs, then the whole answer), and only an answer over the size cap is
- * continued in a second message.
+ * `text-stream.js`: progress notes go out on a throttle, and the answer is sent
+ * as readable plain-text segments as soon as each one completes (issue #3), so a
+ * multi-step turn is visible in the chat while it runs.
  */
 
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from 'node:crypto'
@@ -385,6 +385,29 @@ export function splitForWechat(text, limit = 1800) {
   return parts
 }
 
+/**
+ * Flatten a Feishu `post` payload back to plain text.
+ *
+ * `answerMode: native` hands each finished step to the provider as a `post`.
+ * WeChat has no rich message, so the blocks become lines and the normal chunked
+ * sender does the rest.
+ */
+export function postToPlainText(post) {
+  const content = post?.zh_cn?.content ?? post?.en_us?.content ?? []
+  const lines = []
+  for (const row of Array.isArray(content) ? content : []) {
+    const parts = []
+    for (const item of Array.isArray(row) ? row : []) {
+      if (!item) continue
+      const text = String(item.text ?? '')
+      if (item.tag === 'a' && item.href) parts.push(text ? `${text} (${item.href})` : String(item.href))
+      else parts.push(text)
+    }
+    lines.push(parts.join(''))
+  }
+  return lines.join('\n')
+}
+
 const typingTickets = new Map()
 /** When the last cold read ran; the reconcile loop fires far more often than one is useful. */
 let lastColdReadAt = 0
@@ -522,15 +545,10 @@ export function createWechatProvider(config = {}, deps = {}) {
   const streams = new Map()
   let lastContentByCard = new Map()
 
-  // WeChat has no message editing: a turn is one bubble, not a paragraph feed.
-  // Only the hard size cap still splits, so a very long answer survives the
-  // client's per-message limit.
-  const streamLimits = {
-    ...streamLimitsFromConfig(config),
-    minParagraphChars: Number.POSITIVE_INFINITY,
-    minSentenceChars: Number.POSITIVE_INFINITY,
-    firstSegmentChars: Number.POSITIVE_INFINITY,
-  }
+  // WeChat has no message editing, so the text-stream engine delivers the answer
+  // as readable segments: it splits at paragraph/sentence boundaries, sends the
+  // first slice early, and caps the number and total size of bubbles per turn.
+  const streamLimits = streamLimitsFromConfig(config)
   const settingsOf = () => resolveWechatSettings(config)
   // Per-account settings: one row can carry several WeChat bots, so every request
   // must use the token of the account that owns the conversation.
@@ -608,6 +626,7 @@ export function createWechatProvider(config = {}, deps = {}) {
           await sendText({ chatId: stream.chatId, text: action.text })
           log({ event: 'text-stream', result: 'sent', tag: action.tag, chars: action.text.length })
         } catch (error) {
+          stream.sendFailures = (stream.sendFailures ?? 0) + 1
           log({ event: 'text-stream', result: 'failed', tag: action.tag, reason: String(error).slice(0, 200) })
         }
         continue
@@ -622,6 +641,7 @@ export function createWechatProvider(config = {}, deps = {}) {
           await sendText({ chatId: stream.chatId, text: `内容太长，剩下的已作为文件发在上面（${action.remaining} 字）。` })
           log({ event: 'text-stream', result: 'file-sent', remaining: action.remaining })
         } catch (error) {
+          stream.sendFailures = (stream.sendFailures ?? 0) + 1
           log({ event: 'text-stream', result: 'file-failed', reason: String(error).slice(0, 200) })
         }
       }
@@ -669,6 +689,15 @@ export function createWechatProvider(config = {}, deps = {}) {
   }
 
   /**
+   * Native answers arrive as Feishu `post` payloads. Without this method the
+   * framework treats WeChat as lacking native answers and silently drops every
+   * step, so `answerMode: native` could never deliver anything.
+   */
+  async function sendRichText({ chatId, post }) {
+    return await sendText({ chatId, text: postToPlainText(post) })
+  }
+
+  /**
    * Send one chunk, retrying a transient failure.
    *
    * A `ret=-2 prepare failed` means the cached context token was rejected; that is
@@ -713,50 +742,6 @@ export function createWechatProvider(config = {}, deps = {}) {
     failure.chunkIndex = index
     failure.chunkTotal = total
     throw failure
-  }
-
-  // -------------------------------------------------------------------------
-  // Streaming: WeChat has no message edit, but a repeated `sendmessage` with the
-  // same `client_id` and `message_state: GENERATING` updates the same bubble in
-  // place (verified on the phone), so one answer can grow live instead of being
-  // split into a feed of paragraphs. FINISH marks it done.
-  // -------------------------------------------------------------------------
-  const STREAM_INTERVAL_MS = Number(config.streamIntervalMs) >= 0 ? Number(config.streamIntervalMs) : 900
-  const MAX_STREAM_CHARS = 4000
-  const STREAMING_STATE = 1
-
-  async function sendStreaming(stream, text, final) {
-    const clipped = text.length > MAX_STREAM_CHARS ? text.slice(0, MAX_STREAM_CHARS) : text
-    const messageId = await sendMessage(
-      stream.chatId,
-      [{ type: ITEM_TEXT, text_item: { text: clipped } }],
-      { clientId: stream.clientId, state: final ? MSG_STATE_FINISH : STREAMING_STATE },
-    )
-    stream.lastSentAt = Date.now()
-    stream.lastSentText = text
-    stream.sentAny = true
-    log({ event: 'stream', result: final ? 'finish' : 'update', chars: clipped.length })
-    return messageId
-  }
-
-  async function flushStream(stream, final = false) {
-    const text = String(stream.lastText ?? '')
-    if (!text.trim()) return
-    if (!final && text === stream.lastSentText) return
-    await sendStreaming(stream, text, final)
-  }
-
-  function scheduleStreamFlush(stream, delay) {
-    if (stream.timer) return
-    stream.timer = setTimeout(() => {
-      stream.timer = undefined
-      // A failed update must not become an unhandled rejection: the final
-      // FINISH still carries the whole answer.
-      void flushStream(stream).catch((error) => {
-        log({ event: 'stream', result: 'failed', reason: String(error).slice(0, 200) })
-      })
-    }, Math.max(0, delay))
-    stream.timer.unref?.()
   }
 
   async function sendAttachment({ chatId, path, name }) {
@@ -816,6 +801,7 @@ export function createWechatProvider(config = {}, deps = {}) {
     },
 
     sendText,
+    sendRichText,
     sendAttachment,
 
     /**
@@ -985,13 +971,9 @@ export function createWechatProvider(config = {}, deps = {}) {
           chatId: '',
           contextToken: '',
           engine: createTextStream({ limits: streamLimits }),
-          // One bubble per turn: every GENERATING/FINISH frame below reuses it.
-          clientId: `dsh-wechat-${randomUUID()}`,
           lastText: '',
-          lastSentText: '',
-          lastSentAt: 0,
           timer: undefined,
-          sentAny: false,
+          sendFailures: 0,
         })
         lastContentByCard.set(cardId, '')
         return cardId
@@ -1019,12 +1001,15 @@ export function createWechatProvider(config = {}, deps = {}) {
           await runActions(stream, stream.engine.push(text))
           return { ok: true }
         }
-        // Measured on the phone: the client ignores GENERATING frames for a
-        // bubble it already painted and only renders the FINISH one, so the
-        // in-place "streaming" never showed. Keep the text and send it once at
-        // the end instead of producing duplicate bubbles.
         stream.lastText = text
         lastContentByCard.set(cardId, text)
+        // WeChat cannot edit a message: the client ignores GENERATING frames for a
+        // bubble it already painted and renders a message only on FINISH. So the
+        // answer is not held in one growing bubble — the text-stream engine cuts
+        // the cumulative text at readable boundaries and sends each segment as its
+        // own message as soon as it is complete (issue #3). Nothing is lost at
+        // turn end because the engine tracks how much it already sent.
+        await runActions(stream, stream.engine.push(text))
         return { ok: true }
       },
       async close({ cardId, summary }) {
@@ -1036,19 +1021,18 @@ export function createWechatProvider(config = {}, deps = {}) {
         }
         const text = String(stream.lastText ?? '')
         try {
-          if (text.trim()) {
-            // One turn = one message. Only the hard size cap splits, and the
-            // overflow goes out as ordinary follow-up messages.
-            await flushStream(stream, true)
-            if (text.length > MAX_STREAM_CHARS) {
-              await sendText({ chatId: stream.chatId, text: text.slice(MAX_STREAM_CHARS) })
-            }
-          }
+          // Both the unsegmented remainder and the `typing off` action come from
+          // here; long tails are turned into a file by the engine.
+          await runActions(stream, stream.engine.finish(text))
         } catch (error) {
           const reason = String(error?.message ?? error)
+          stream.sendFailures = (stream.sendFailures ?? 0) + 1
           log({ event: 'stream', result: 'finish-failed', reason: reason.slice(0, 200) })
+        }
+        if ((stream.sendFailures ?? 0) > 0) {
+          log({ event: 'stream', result: 'finish-failed', failed: stream.sendFailures })
           // Each chunk already retried with backoff; reaching this point means the
-          // answer is now incomplete on the user's phone. Retrying the whole flush
+          // answer is incomplete on the user's phone. Retrying the whole answer
           // would resend the head, so say so instead — a partial answer the user
           // knows about is recoverable, a silent one is not.
           try {
@@ -1060,7 +1044,6 @@ export function createWechatProvider(config = {}, deps = {}) {
             log({ event: 'stream', result: 'finish-notice-failed', reason: String(noticeError?.message ?? noticeError).slice(0, 160) })
           }
         }
-        await runActions(stream, stream.engine.finish(''))
         streams.delete(cardId)
         lastContentByCard.delete(cardId)
         return { ok: true }
