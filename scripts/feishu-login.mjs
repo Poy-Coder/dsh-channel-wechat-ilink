@@ -41,6 +41,8 @@ const ensureUtf8Console = () => {
 ensureUtf8Console()
 
 const STATE_PATH = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'feishu-channel.json')
+/** Per-account credentials for multi-account rows (`--account <id>`). */
+const ACCOUNTS_PATH = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'feishu-accounts.json')
 /** Where an in-flight scan run is remembered, so `--begin` and `--poll` can be two calls. */
 const PENDING_PATH = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'feishu-login-pending.json')
 const ENDPOINT = '/oauth/v1/app/registration'
@@ -96,6 +98,49 @@ const readState = () => {
   } catch {
     return undefined
   }
+}
+
+const accountKeyOf = (value) => String(value ?? '').trim()
+  .replace(/[^A-Za-z0-9._-]+/g, '-')
+  .replace(/^-+|-+$/g, '')
+const argValue = (flag) => {
+  const at = process.argv.indexOf(flag)
+  return at >= 0 ? String(process.argv[at + 1] ?? '').trim() : ''
+}
+const accountIdFromArgv = () => accountKeyOf(argValue('--account'))
+const labelFromArgv = () => argValue('--label')
+const readAccountsFile = () => {
+  try {
+    const parsed = JSON.parse(readFileSync(ACCOUNTS_PATH, 'utf8'))
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+const readStateFor = (account = accountIdFromArgv()) => {
+  if (!account) return readState()
+  const entry = readAccountsFile()[account]
+  return entry && typeof entry === 'object' ? entry : undefined
+}
+const pendingPathFor = (account = accountIdFromArgv()) => (
+  account
+    ? join(process.env.DSH_HOME || join(homedir(), '.dsh'), `feishu-login-pending.${account}.json`)
+    : PENDING_PATH
+)
+const qrPathFor = (account = accountIdFromArgv()) => (
+  join(process.env.DSH_HOME || join(homedir(), '.dsh'), `feishu-login-qr${account ? `.${account}` : ''}.png`)
+)
+const saveState = (state, account = accountIdFromArgv()) => {
+  if (!account) {
+    mkdirSync(dirname(STATE_PATH), { recursive: true })
+    writeFileSync(STATE_PATH, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 })
+    return STATE_PATH
+  }
+  const all = readAccountsFile()
+  all[account] = state
+  mkdirSync(dirname(ACCOUNTS_PATH), { recursive: true })
+  writeFileSync(ACCOUNTS_PATH, `${JSON.stringify(all, null, 2)}\n`, { mode: 0o600 })
+  return ACCOUNTS_PATH
 }
 
 /**
@@ -165,6 +210,7 @@ async function poll({ origin = ORIGINS.feishu, deviceCode }) {
       appId: String(payload.client_id),
       appSecret: String(payload.client_secret),
       tenantBrand: brand,
+      openId: String(payload?.user_info?.open_id ?? payload?.open_id ?? ''),
       origin: nextOrigin,
     }
   }
@@ -185,11 +231,12 @@ const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms) })
  * later tool call — an agent must not hold a turn open while someone finds their phone.
  */
 async function startRun({ mode }) {
-  const existing = readState()
+  const account = accountIdFromArgv()
+  const existing = readStateFor(account)
   const createOnly = mode === 'create'
   const start = await begin({ createOnly, appId: createOnly ? undefined : existing?.appId })
 
-  const qrImage = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'feishu-login-qr.png')
+  const qrImage = qrPathFor(account)
   let image = ''
   try {
     // renderQr returns `{ png, width }`; callers only need the path they can send.
@@ -199,6 +246,7 @@ async function startRun({ mode }) {
 
   const pending = {
     mode,
+    ...(account ? { account } : {}),
     deviceCode: start.deviceCode,
     origin: ORIGINS.feishu,
     verifyUri: start.verifyUri,
@@ -209,11 +257,12 @@ async function startRun({ mode }) {
     startedAt: Date.now(),
   }
   mkdirSync(dirname(PENDING_PATH), { recursive: true })
-  writeFileSync(PENDING_PATH, `${JSON.stringify(pending, null, 2)}\n`, { mode: 0o600 })
+  writeFileSync(pendingPathFor(account), `${JSON.stringify(pending, null, 2)}\n`, { mode: 0o600 })
 
   return {
     state: 'started',
     mode,
+    ...(account ? { account } : {}),
     // The agent sends these two to the chat: the link works by tapping, the image works by
     // scanning from another screen. Both expire together.
     url: start.verifyUri,
@@ -229,15 +278,17 @@ async function startRun({ mode }) {
  * @param {{ wait?: boolean }} options
  */
 async function pollRun({ wait = false } = {}) {
+  const account = accountIdFromArgv()
+  const pendingPath = pendingPathFor(account)
   let pending
   try {
-    pending = JSON.parse(readFileSync(PENDING_PATH, 'utf8'))
+    pending = JSON.parse(readFileSync(pendingPath, 'utf8'))
   } catch {
     return { state: 'none', hint: '没有进行中的扫码，先运行 --begin' }
   }
   if (!pending?.deviceCode) return { state: 'none', hint: '记录不完整，重新运行 --begin' }
   if (Date.now() > Number(pending.expiresAt ?? 0)) {
-    removePending()
+    removePending(pendingPath)
     return { state: 'expired', hint: '二维码已过期，重新运行 --begin' }
   }
 
@@ -246,43 +297,50 @@ async function pollRun({ wait = false } = {}) {
     const result = await poll({ origin: pending.origin ?? ORIGINS.feishu, deviceCode: pending.deviceCode })
     if (result.origin) {
       pending.origin = result.origin
-      try { writeFileSync(PENDING_PATH, `${JSON.stringify(pending, null, 2)}\n`, { mode: 0o600 }) } catch { /* best effort */ }
+      try { writeFileSync(pendingPath, `${JSON.stringify(pending, null, 2)}\n`, { mode: 0o600 }) } catch { /* best effort */ }
     }
 
     if (result.state === 'success') {
+      const previous = readStateFor(account) ?? {}
       const state = {
+        ...previous,
+        ...(account ? { label: labelFromArgv() || String(previous.label ?? '').trim() || account } : {}),
         appId: result.appId,
         appSecret: result.appSecret,
         region: result.tenantBrand === 'lark' ? 'lark' : 'feishu',
-        ...(readState()?.defaultChatId ? { defaultChatId: readState().defaultChatId } : {}),
+        ...(result.openId ? { ownerOpenId: result.openId } : {}),
+        ...(previous?.defaultChatId ? { defaultChatId: previous.defaultChatId } : {}),
       }
-      mkdirSync(dirname(STATE_PATH), { recursive: true })
-      writeFileSync(STATE_PATH, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 })
-      removePending()
+      const savedTo = saveState(state, account)
+      removePending(pendingPath)
       return {
         state: 'success',
+        ...(account ? { account } : {}),
         appId: state.appId,
         region: state.region,
-        savedTo: STATE_PATH,
-        next: '在 profile 里打开 inboundEnabled，然后发一条飞书消息',
+        savedTo,
+        next: account
+          ? '账号已保存；重启 DSH 或等最多 15 秒自动接入，然后给这个机器人发一条飞书消息'
+          : '在 profile 里打开 inboundEnabled，然后发一条飞书消息',
       }
     }
-    if (result.state === 'denied') { removePending(); return { state: 'denied', hint: '用户在手机端取消了授权' } }
-    if (result.state === 'expired') { removePending(); return { state: 'expired', hint: '二维码已过期，重新运行 --begin' } }
+    if (result.state === 'denied') { removePending(pendingPath); return { state: 'denied', hint: '用户在手机端取消了授权' } }
+    if (result.state === 'expired') { removePending(pendingPath); return { state: 'expired', hint: '二维码已过期，重新运行 --begin' } }
     if (result.state === 'error') { return { state: 'error', detail: result.detail } }
     if (result.state === 'slow_down') { interval += 5_000 }
     if (!wait) return { state: 'pending', hint: '还没确认；用户扫码后再运行一次 --poll' }
-    if (Date.now() > Number(pending.expiresAt ?? 0)) { removePending(); return { state: 'expired', hint: '二维码已过期' } }
+    if (Date.now() > Number(pending.expiresAt ?? 0)) { removePending(pendingPath); return { state: 'expired', hint: '二维码已过期' } }
     await sleep(interval)
   }
 }
 
 /** Drop the in-flight marker; a finished or abandoned run must not look active. */
-function removePending() {
-  try { unlinkSync(PENDING_PATH) } catch { /* already gone */ }
+function removePending(path = pendingPathFor()) {
+  try { unlinkSync(path) } catch { /* already gone */ }
 }
 async function scan({ mode }) {
-  const existing = readState()
+  const account = accountIdFromArgv()
+  const existing = readStateFor(account)
   const createOnly = mode === 'create'
   const start = await begin({
     createOnly,
@@ -295,7 +353,7 @@ async function scan({ mode }) {
   if (start.userCode) log(`  配对码：${start.userCode}`)
   log('')
   try {
-    const png = await renderQr(start.verifyUri, { out: join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'feishu-login-qr.png') })
+    const png = await renderQr(start.verifyUri, { out: qrPathFor(account) })
     if (png) log(`  （终端二维码已渲染；图片：${png}）`)
   } catch { /* the link alone is enough */ }
 
@@ -315,18 +373,21 @@ async function scan({ mode }) {
 
     // success
     const state = {
+      ...existing,
+      ...(account ? { label: labelFromArgv() || String(existing?.label ?? '').trim() || account } : {}),
       appId: result.appId,
       appSecret: result.appSecret,
       region: result.tenantBrand === 'lark' ? 'lark' : 'feishu',
+      ...(result.openId ? { ownerOpenId: result.openId } : {}),
       ...(existing?.defaultChatId ? { defaultChatId: existing.defaultChatId } : {}),
     }
-    mkdirSync(dirname(STATE_PATH), { recursive: true })
-    writeFileSync(STATE_PATH, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 })
+    const savedTo = saveState(state, account)
     log('')
     log(mode === 'create' ? '✅ 应用已创建，权限和事件已一并配置' : '✅ 缺失的权限已补齐')
+    if (account) log(`   账号:   ${account}${state.label ? `（${state.label}）` : ''}`)
     log(`   appId:  ${state.appId}`)
     log(`   region: ${state.region}`)
-    log(`   凭据：  ${STATE_PATH}（0600）`)
+    log(`   凭据：  ${savedTo}（0600）`)
     log('')
     log('下一步：在 profile 里打开 inboundEnabled，然后发一条飞书消息。')
     return
@@ -335,12 +396,27 @@ async function scan({ mode }) {
 }
 
 const status = () => {
-  const state = readState()
-  if (!state?.appId) { log('未配置：' + STATE_PATH); return }
+  const account = accountIdFromArgv()
+  const state = readStateFor(account)
+  if (account) {
+    if (!state?.appId) { log(`未配置账号 ${account}：${ACCOUNTS_PATH}`); return }
+    log(`账号:   ${account}`)
+    log(`标签:   ${state.label || account}`)
+    log(`appId:  ${state.appId}`)
+    log(`region: ${state.region ?? 'feishu'}`)
+    log(`secret: ${state.appSecret ? '已保存（0600）' : '缺失'}`)
+    log(`默认群: ${state.defaultChatId || '(未记录)'}`)
+    return
+  }
+  if (!state?.appId) log('未配置：' + STATE_PATH)
+  else {
   log(`appId:  ${state.appId}`)
   log(`region: ${state.region ?? 'feishu'}`)
   log(`secret: ${state.appSecret ? '已保存（0600）' : '缺失'}`)
   log(`默认群: ${state.defaultChatId || '(未记录)'}`)
+  }
+  const accountIds = Object.keys(readAccountsFile())
+  if (accountIds.length > 0) log(`多账号凭据：${accountIds.join(', ')}（${ACCOUNTS_PATH}）`)
 }
 
 const main = async () => {
@@ -366,16 +442,18 @@ const main = async () => {
   if (args.includes('--help') || args.includes('-h')) {
     log('用法：')
     log('  node scripts/feishu-login.mjs           扫码创建应用（等待确认，人在终端前用）')
+    log('  node scripts/feishu-login.mjs --account <id> [--label <名字>]  扫码添加一个多账号机器人')
     log('  node scripts/feishu-login.mjs --fix     给已配置的应用补齐缺失权限')
     log('  node scripts/feishu-login.mjs --begin   只发起：打印链接、配对码、二维码图片路径后退出')
     log('  node scripts/feishu-login.mjs --poll    检查 --begin 发起的那次（--wait 持续等待）')
     log('  node scripts/feishu-login.mjs --status  查看已保存的凭据')
     log('')
     log('Agent 用法：--begin → 把 url 和 qrImage 发到聊天里 → 用户扫码后 --poll')
+    log('多账号：--account fs2 --begin → 发送二维码 → --account fs2 --poll；凭据写入 feishu-accounts.json，最多 15 秒自动接入')
     return
   }
   if (args.includes('--fix')) {
-    if (!readState()?.appId) { fail('还没有配置应用，先运行不带参数的版本创建。'); return }
+    if (!readStateFor()?.appId) { fail('还没有配置应用，先运行不带参数的版本创建。'); return }
     await scan({ mode: 'fix' })
     return
   }

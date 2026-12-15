@@ -67,6 +67,28 @@ function fileSettings() {
   return value
 }
 
+/** Per-account credentials written by `scripts/feishu-login.mjs --account <id>`. */
+export function feishuAccountsFilePath() {
+  const home = String(globalThis.process?.env?.DSH_HOME ?? '').trim() || join(homedir(), '.dsh')
+  return join(home, 'feishu-accounts.json')
+}
+
+let accountsFileCache = { path: '', readAt: 0, value: {} }
+export function readFeishuAccountsFile() {
+  const path = feishuAccountsFilePath()
+  const now = Date.now()
+  if (accountsFileCache.path === path && now - accountsFileCache.readAt < FILE_TTL_MS) return accountsFileCache.value
+  let value = {}
+  try {
+    const parsed = JSON.parse(readFileSync(path, 'utf8'))
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) value = parsed
+  } catch {
+    value = {}
+  }
+  accountsFileCache = { path, readAt: now, value }
+  return value
+}
+
 const firstNonEmpty = (...values) => {
   for (const value of values) {
     const text = String(value ?? '').trim()
@@ -798,11 +820,33 @@ export function createFeishuProvider(config = {}, deps = {}) {
   const accountEntry = (accountId) => {
     const wanted = String(accountId ?? '').trim()
     if (!wanted) return undefined
-    return accounts.find((item) => item && (
+    const fromConfig = accounts.find((item) => item && (
       String(item.id ?? '') === wanted
       || String(item.accountId ?? '') === wanted
       || String(item.appId ?? '') === wanted
     ))
+    // QR-added accounts live in feishu-accounts.json; a configured entry and the
+    // file may describe the same account, so merge non-empty config fields over it.
+    const stored = readFeishuAccountsFile()
+    const fileEntries = Object.entries(stored).filter(([, value]) => value && typeof value === 'object')
+    const fileHit = stored[wanted]
+      ? { key: wanted, value: stored[wanted] }
+      : fileEntries.find(([, value]) => (
+        String(value.id ?? '') === wanted
+        || String(value.appId ?? '') === wanted
+        || String(value.accountId ?? '') === wanted
+      ))
+    if (!fromConfig && !fileHit) return undefined
+    const merged = { ...(fileHit?.value ?? {}) }
+    if (fromConfig) {
+      for (const key of ['id', 'label', 'appId', 'appSecret', 'region', 'defaultChatId']) {
+        const value = String(fromConfig[key] ?? '').trim()
+        if (value) merged[key] = value
+      }
+      if (Array.isArray(fromConfig.allowedUsers) && fromConfig.allowedUsers.length > 0) merged.allowedUsers = fromConfig.allowedUsers
+    }
+    if (!merged.id) merged.id = String(fromConfig?.id ?? fileHit?.key ?? wanted)
+    return merged
   }
   /**
    * Settings for one account entry.
@@ -1011,6 +1055,37 @@ export function createFeishuProvider(config = {}, deps = {}) {
         const resolved = await settingsAsync(account)
         await updateCardJson(resolved.baseUrl, await token(account, signal), { cardId, card, sequence }, signal)
       },
+    },
+
+    /**
+     * Accounts written by `scripts/feishu-login.mjs --account <id>` that are not
+     * in the row's `accounts` list yet. The framework starts them without a
+     * restart (within one poll), each with its own state file and sub-workspace.
+     */
+    extraAccounts() {
+      const stored = readFeishuAccountsFile()
+      const knownIds = new Set()
+      const knownApps = new Set()
+      for (const entry of accounts) {
+        if (!entry) continue
+        if (entry.id) knownIds.add(String(entry.id))
+        if (entry.accountId) knownIds.add(String(entry.accountId))
+        if (entry.appId) knownApps.add(String(entry.appId))
+      }
+      return Object.entries(stored)
+        .filter(([id, value]) => value && value.appId && value.appSecret
+          && !knownIds.has(id) && !knownApps.has(String(value.appId ?? '')))
+        .map(([id, value]) => ({
+          id,
+          label: String(value.label ?? '').trim() || id,
+          appId: String(value.appId ?? ''),
+          appSecret: String(value.appSecret ?? ''),
+          region: String(value.region ?? ''),
+          defaultChatId: String(value.defaultChatId ?? ''),
+          allowedUsers: Array.isArray(value.allowedUsers) && value.allowedUsers.length > 0
+            ? value.allowedUsers.map((item) => String(item).trim()).filter(Boolean)
+            : String(value.ownerOpenId ?? '').trim() ? [String(value.ownerOpenId).trim()] : [],
+        }))
     },
 
     // --- thinking process (native CoT) -------------------------------------

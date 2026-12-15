@@ -2659,6 +2659,44 @@ export function configForAccount(config, account) {
   }
 }
 
+/** Normalize one provider-reported account (a QR/login credentials file entry). */
+function normalizeExtraAccount(entry) {
+  const id = accountKey(String(entry?.id ?? '').trim() || String(entry?.accountId ?? '').trim() || String(entry?.appId ?? '').trim())
+  if (!id) return undefined
+  return {
+    id,
+    label: String(entry?.label ?? '').trim() || id,
+    accountId: String(entry?.accountId ?? '').trim(),
+    botToken: '',
+    appId: String(entry?.appId ?? '').trim(),
+    appSecret: String(entry?.appSecret ?? '').trim(),
+    region: String(entry?.region ?? '').trim(),
+    defaultChatId: String(entry?.defaultChatId ?? '').trim(),
+    allowedUsers: Array.isArray(entry?.allowedUsers)
+      ? entry.allowedUsers.map((value) => String(value).trim()).filter(Boolean)
+      : [],
+  }
+}
+
+/**
+ * Every account this row can serve: the configured ones plus those a provider
+ * reports from a login credentials file (WeChat `wechat-accounts.json`, Feishu
+ * `feishu-accounts.json`). Used where a session has to be mapped back to its bot.
+ */
+function allChannelAccounts(config) {
+  const list = channelAccounts(config)
+  const seen = new Set(list.map((account) => account.id))
+  let extra = []
+  try { extra = provider().extraAccounts?.() ?? [] } catch { extra = [] }
+  for (const entry of extra) {
+    const account = normalizeExtraAccount(entry)
+    if (!account || seen.has(account.id)) continue
+    seen.add(account.id)
+    list.push(account)
+  }
+  return list
+}
+
 function readChannelState(config) {
   try {
     const parsed = JSON.parse(readFileSync(channelStatePath(config), 'utf8'))
@@ -2837,7 +2875,7 @@ function currentSessionId(config) {
 function accountIdForExec(config, exec) {
   const sessionId = String(exec?.agent?.session?.id ?? exec?.agent?.id ?? '').trim()
   if (!sessionId) return ''
-  for (const account of channelAccounts(config)) {
+  for (const account of allChannelAccounts(config)) {
     if (currentSessionId(configForAccount(config, account)) === sessionId) return account.id
   }
   return ''
@@ -3178,8 +3216,8 @@ export async function statusText(ctx, config, chatId) {
     `问答：${config.questionCards === false ? '关闭' : '开启'}${pendingQuestions.size > 0 ? `（等待回答 ${pendingQuestions.size}）` : ''}`,
     `审批：${config.approvalPrompts === false ? '关闭' : '开启'}${pendingApprovals.size > 0 ? `（等待批准 ${pendingApprovals.size}）` : ''}`,
     `提供方：${provider().id}`,
-    ...(channelAccounts(config).length > 0
-      ? [`账号：${channelAccounts(config).map((account) => {
+    ...(allChannelAccounts(config).length > 0
+      ? [`账号：${allChannelAccounts(config).map((account) => {
         const bound = currentSessionId(configForAccount(config, account))
         return `${account.label}${bound ? `（${bound.slice(0, 8)}）` : '（未绑定）'}`
       }).join(' · ')}`]
@@ -4753,36 +4791,45 @@ async function flushPendingInbound(ctx, config, seen) {
 
 function startInbound(ctx, config) {
   const accounts = channelAccounts(config)
-  if (accounts.length === 0) {
-    startInboundForAccount(ctx, config, undefined)
-    return
-  }
-
   const started = new Set()
   const startOne = (account) => {
-    if (!account || started.has(account.id)) return
+    if (!account || !account.id || started.has(account.id)) return false
     started.add(account.id)
     startInboundForAccount(ctx, configForAccount(config, account), account)
+    return true
   }
-  for (const account of accounts) startOne(account)
+  const extraAccounts = () => {
+    let extra = []
+    try { extra = provider().extraAccounts?.() ?? [] } catch { extra = [] }
+    return extra.map(normalizeExtraAccount).filter(Boolean)
+  }
+  const extras = extraAccounts()
 
-  // 扫码免重启：`wechat-accounts.json` 里新出现的账号自动接入（最多 15 秒）。
+  if (accounts.length === 0) {
+    // The legacy single-account path keeps running; QR-added accounts run beside it.
+    // When only QR-added accounts exist and no single-account credentials are
+    // configured, skip the empty legacy loop instead of reporting it as down.
+    let startLegacy = extras.length === 0
+    if (!startLegacy) {
+      try {
+        const base = provider().settings?.() ?? {}
+        startLegacy = Boolean((base.appId && base.appSecret) || base.configured)
+      } catch { startLegacy = false }
+    }
+    if (startLegacy) startInboundForAccount(ctx, config, undefined)
+  } else {
+    for (const account of accounts) startOne(account)
+  }
+  for (const account of extras) startOne(account)
+
+  // 扫码免重启：登录凭据文件里新出现的账号自动接入（最多 15 秒）。
   ctx.inject(['agents'], (scoped) => {
     scoped.effect(() => {
       const timer = setInterval(() => {
-        let extra = []
-        try { extra = provider().extraAccounts?.() ?? [] } catch { extra = [] }
-        for (const entry of extra) {
-          const id = accountKey(String(entry?.id ?? '').trim() || String(entry?.accountId ?? ''))
-          if (started.has(id)) continue
-          startOne({
-            id,
-            label: String(entry?.label ?? '').trim() || id,
-            accountId: String(entry?.accountId ?? '').trim(),
-            botToken: '',
-            allowedUsers: [],
-          })
-          logInbound(config, { event: 'account', result: 'hot-added', account: id })
+        for (const account of extraAccounts()) {
+          if (startOne(account)) {
+            logInbound(config, { event: 'account', result: 'hot-added', account: account.id })
+          }
         }
       }, 15_000)
       timer.unref?.()
