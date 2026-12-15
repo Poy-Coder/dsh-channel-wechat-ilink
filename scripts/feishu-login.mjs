@@ -247,6 +247,7 @@ async function startRun({ mode }) {
   const pending = {
     mode,
     ...(account ? { account } : {}),
+    ...(labelFromArgv() ? { label: labelFromArgv() } : {}),
     deviceCode: start.deviceCode,
     origin: ORIGINS.feishu,
     verifyUri: start.verifyUri,
@@ -304,7 +305,10 @@ async function pollRun({ wait = false } = {}) {
       const previous = readStateFor(account) ?? {}
       const state = {
         ...previous,
-        ...(account ? { label: labelFromArgv() || String(previous.label ?? '').trim() || account } : {}),
+        ...(account ? {
+          label: labelFromArgv() || String(pending.label ?? '').trim()
+            || String(previous.label ?? '').trim() || account,
+        } : {}),
         appId: result.appId,
         appSecret: result.appSecret,
         region: result.tenantBrand === 'lark' ? 'lark' : 'feishu',

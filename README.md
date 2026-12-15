@@ -24,7 +24,7 @@ dsh plugin add dsh-channel-wechat-ilink
 
 ```bash
 dsh plugin add https://github.com/Poy-Coder/dsh-channel-wechat-ilink
-dsh plugin add https://github.com/Poy-Coder/dsh-channel-wechat-ilink/releases/download/v0.1.44/dsh-channel-wechat-ilink-0.1.44.tgz
+dsh plugin add https://github.com/Poy-Coder/dsh-channel-wechat-ilink/releases/download/v0.1.45/dsh-channel-wechat-ilink-0.1.45.tgz
 ```
 
 依赖必须用扁平结构装（非 ASCII 目录下 pnpm 的软链会把路径写坏）：`pnpm install --node-linker=hoisted`。
@@ -143,11 +143,11 @@ dsh plugin add https://github.com/Poy-Coder/dsh-channel-wechat-ilink/releases/do
 ```yaml
 accounts:
   - id: wx1            # 状态文件名用，仅 ASCII
-    label: 阿彻         # 子工作区目录名，可中文
+    label: 账号A         # 子工作区目录名，可中文
     accountId: 514c648b28c5@im.bot
     botToken: <token>   # 可留空：从 ~/.dsh/wechat-accounts.json 读
   - id: wx2
-    label: 小满
+    label: 账号B
     accountId: ...
 ```
 
