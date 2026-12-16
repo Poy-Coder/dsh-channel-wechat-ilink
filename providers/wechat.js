@@ -862,10 +862,17 @@ export function createWechatProvider(config = {}, deps = {}) {
         if (entry.id) known.add(String(entry.id))
         if (entry.accountId) known.add(String(entry.accountId))
       }
+      // The legacy single-account credentials file is already started as the
+      // base loop; the same bot must not run a second time from the accounts file.
+      const legacy = settingsOf()
+      const legacyAccountId = String(legacy.accountId ?? '').trim()
+      const legacyToken = String(legacy.botToken ?? '').trim()
+      if (legacyAccountId) known.add(legacyAccountId)
       const stored = readWechatAccountsFile()
       return Object.entries(stored)
         .filter(([id, value]) => value && value.botToken
-          && !known.has(id) && !known.has(String(value.accountId ?? '')))
+          && !known.has(id) && !known.has(String(value.accountId ?? ''))
+          && !(legacyToken && String(value.botToken ?? '') === legacyToken))
         .map(([id, value]) => ({ id, label: id, accountId: String(value.accountId ?? '') }))
     },
 

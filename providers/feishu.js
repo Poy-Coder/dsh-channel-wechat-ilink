@@ -1072,6 +1072,10 @@ export function createFeishuProvider(config = {}, deps = {}) {
         if (entry.accountId) knownIds.add(String(entry.accountId))
         if (entry.appId) knownApps.add(String(entry.appId))
       }
+      // Same reasoning as WeChat: the legacy single-account app is already
+      // running as the base loop and must not start again from feishu-accounts.json.
+      const legacyAppId = String(resolveSettings(config).appId ?? '').trim()
+      if (legacyAppId) knownApps.add(legacyAppId)
       return Object.entries(stored)
         .filter(([id, value]) => value && value.appId && value.appSecret
           && !knownIds.has(id) && !knownApps.has(String(value.appId ?? '')))
