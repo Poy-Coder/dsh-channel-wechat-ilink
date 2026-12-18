@@ -47,6 +47,7 @@ const UPLOAD_IMAGE = 1
 const UPLOAD_FILE = 3
 const ITEM_TEXT = 1
 const ITEM_IMAGE = 2
+const ITEM_VOICE = 3
 const ITEM_FILE = 4
 const MSG_TYPE_BOT = 2
 const MSG_STATE_FINISH = 2
@@ -493,7 +494,14 @@ export function decryptMedia(cipher, key, { encrypted = true } = {}) {
   return raw
 }
 
-const aesEncrypt = (plain, key) => Buffer.concat([createCipheriv('aes-128-ecb', key, null).update(plain), createCipheriv('aes-128-ecb', key, null).final()])
+// One cipher for update + final: the tail shorter than a block lives in the
+// cipher until final() pads it. Creating a second cipher for final() (issue #7)
+// dropped that tail whenever the plaintext length was not a multiple of 16 —
+// the upload still succeeded and the file opened on the phone, truncated.
+const aesEncrypt = (plain, key) => {
+  const cipher = createCipheriv('aes-128-ecb', key, null)
+  return Buffer.concat([cipher.update(plain), cipher.final()])
+}
 const paddedSize = (size) => Math.ceil((size + 1) / 16) * 16
 
 // Inbound media is referenced by a short key the framework passes back to
@@ -978,6 +986,7 @@ export function createWechatProvider(config = {}, deps = {}) {
       const textItem = items.find((item) => item?.type === ITEM_TEXT)
       const imageKeys = []
       const files = []
+      const voiceTexts = []
       let unsupported = ''
       items.forEach((item, index) => {
         if (item?.type === ITEM_IMAGE && item.image_item?.media) {
@@ -988,13 +997,21 @@ export function createWechatProvider(config = {}, deps = {}) {
           const key = `${messageId}:${index}`
           pendingMedia.set(key, { kind: 'file', media: item.file_item.media, fileName: item.file_item.file_name })
           files.push({ fileKey: key, fileName: String(item.file_item.file_name ?? 'file.bin') })
+        } else if (item?.type === ITEM_VOICE) {
+          // iLink speech-to-text arrives as `voice_item.text`; use it as the
+          // prompt instead of dropping the message as an unsupported type (#6).
+          // The SILK audio itself is not decoded, so a voice with no transcript
+          // stays unsupported rather than becoming an empty turn.
+          const transcript = String(item.voice_item?.text ?? '').trim()
+          if (transcript) voiceTexts.push(transcript)
+          else unsupported = unsupported || 'voice:no-text'
         } else if (item?.type && ![ITEM_TEXT, ITEM_IMAGE, ITEM_FILE].includes(item.type)) {
           unsupported = unsupported || `type:${item.type}`
         }
       })
       if (message?.context_token) rememberContextToken(chatId, String(message.context_token), accountId)
       const quoted = quoteTextOf(items)
-      const bodyText = String(textItem?.text_item?.text ?? '')
+      const bodyText = [String(textItem?.text_item?.text ?? ''), ...voiceTexts].filter(Boolean).join('\n')
       return {
         dedupeKey: messageId,
         chatId,

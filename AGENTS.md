@@ -79,6 +79,17 @@ build running — the classic "I updated it and nothing changed".
   stored per bot (`<ilink_bot_id>|<userId>`), so two bots of one WeChat user no
   longer echo each other's token; pre-0.1.47 entries serve only the single-account
   bot in `wechat-channel.json`.
+- **Outbound media must round-trip (0.1.48, issue #7).** `aesEncrypt` runs
+  `update` and `final` on ONE `aes-128-ecb` cipher. A second cipher for
+  `final()` only emits the padding block, so any plaintext whose length is not a
+  multiple of 16 lost its tail silently (upload returned ok, the phone opened a
+  truncated file). The test uploads 0/1/15/16/17/20/31/32/33/48/64/65-byte files
+  and an image, then decrypts the captured upload body.
+- **Voice inbound is text from `voice_item.text` (0.1.48, issue #6).**
+  `item.type=3` is `ITEM_VOICE`; its transcript joins the prompt after any
+  `text_item` (joined with `\n`). A voice item with no/blank transcript sets
+  `unsupported = 'voice:no-text'`, which drops the message loudly instead of
+  starting an empty turn. The SILK audio is never decoded.
 
 ## Releasing
 

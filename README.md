@@ -24,7 +24,7 @@ dsh plugin add dsh-channel-wechat-ilink
 
 ```bash
 dsh plugin add https://github.com/Poy-Coder/dsh-channel-wechat-ilink
-dsh plugin add https://github.com/Poy-Coder/dsh-channel-wechat-ilink/releases/download/v0.1.47/dsh-channel-wechat-ilink-0.1.47.tgz
+dsh plugin add https://github.com/Poy-Coder/dsh-channel-wechat-ilink/releases/download/v0.1.48/dsh-channel-wechat-ilink-0.1.48.tgz
 ```
 
 依赖必须用扁平结构装（非 ASCII 目录下 pnpm 的软链会把路径写坏）：`pnpm install --node-linker=hoisted`。
@@ -78,6 +78,7 @@ dsh plugin add https://github.com/Poy-Coder/dsh-channel-wechat-ilink/releases/do
 |---|---|
 | 任意一句话 | 当前会话继续对话；回答**一条完整消息**发回（超过 1800 字才拆续条） |
 | 图片 / 文件 | 存到工作区，模型能看到（图片按视觉输入，文件给路径） |
+| 语音 | 直接用微信给的转写文字（`voice_item.text`）当提问；没带转写文字的语音记一条 `voice:no-text` 后忽略（不解码音频） |
 | 让它发文件 | 用 `wechat_send_file` 工具回传，图片走图片消息，其他走文件消息 |
 
 **斜杠命令**（发 `/` 会回命令列表）
@@ -192,6 +193,8 @@ accounts:
 - **多账号尚未实机验证**：目前只有单元/回归测试，没有用两个真实微信号走过完整链路；真机问题请提到 issue #1。
 - [ ] **多联系人分会话**：同一个 bot 下按发送者隔离会话；现在所有入站共用一个会话。
 - [x] 单 bot 接入（当前版本）。
+- [x] **语音消息**（issue #6）：读取 iLink 带来的 `voice_item.text` 转写当提问；没有转写的语音保持丢弃（日志写 `voice:no-text`），暂不解码 SILK 音频。
+- [x] **出站媒体被截断**（issue #7）：0.1.48 修掉 `aesEncrypt` 用两个 cipher 导致非 16 字节倍数的文件/图片尾部丢失；上传后能完整解回。
 
 同类项目参考：openilink-hub 支持多账号绑定与自动续期；ComWeChatRobot 支持微信多开；wechaty 一个实例对应一个账号（多账号靠多实例）；chatgpt-on-wechat 以单账号运行为主。
 
