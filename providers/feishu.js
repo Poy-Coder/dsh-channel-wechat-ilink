@@ -121,6 +121,9 @@ export function resolveSettings(config = {}) {
     appId: firstNonEmpty(config.appId, env.FEISHU_APP_ID, file.appId),
     appSecret: firstNonEmpty(config.appSecret, env.FEISHU_APP_SECRET, file.appSecret),
     defaultChatId: firstNonEmpty(config.defaultChatId, file.defaultChatId),
+    // Written by `scripts/feishu-login.mjs`: the open_id of the person who scanned.
+    // open_id is per-app, so this is the only identity that survives an app switch.
+    ownerOpenId: firstNonEmpty(file.ownerOpenId),
     region,
     baseUrl: REGION_BASE[region] ?? REGION_BASE.feishu,
   }
@@ -168,6 +171,40 @@ function feishuError(payload, fallback) {  const code = payload?.code
   const msg = payload?.msg ?? payload?.message
   if (code === undefined || code === 0) return fallback
   return `Feishu API error ${code}${msg ? `: ${msg}` : ''}`
+}
+
+/**
+ * Can this bot still post into one chat?
+ *
+ * `GET im/v1/chats/{id}` is not the check: for a chat the bot is not a member of it
+ * still answers 0 with empty counts, so a dead binding looks healthy. Listing one
+ * message answers 230002 "Bot/User can NOT be out of the chat" in exactly that
+ * state — the same error a send would have returned. A re-scan that creates a new
+ * app leaves every chat id of the old app in that state while the long connection
+ * still reports ready (issue #10).
+ *
+ * @returns {Promise<{ usable: boolean | undefined, reason: string }>} `usable` stays
+ *   `undefined` when the check itself could not run (scope, rate limit, network), so
+ *   an unverifiable chat is never reported as broken.
+ */
+export async function probeChatUsable(resolved, chatId, signal) {
+  const id = String(chatId ?? '').trim()
+  if (!id) return { usable: undefined, reason: '' }
+  try {
+    const accessToken = await tenantToken(resolved.baseUrl, resolved.appId, resolved.appSecret, signal)
+    const url = `${resolved.baseUrl}/open-apis/im/v1/messages?container_id_type=chat`
+      + `&container_id=${encodeURIComponent(id)}&page_size=1`
+    const response = await fetch(url, { headers: { authorization: `Bearer ${accessToken}` }, signal })
+    const payload = await response.json().catch(() => undefined)
+    const code = Number(payload?.code ?? 0)
+    if (response.ok && code === 0) return { usable: true, reason: '' }
+    if (code === 230002) {
+      return { usable: false, reason: 'Feishu 230002: 机器人不在这个会话里（换应用后旧会话失效）' }
+    }
+    return { usable: undefined, reason: feishuError(payload, `Feishu chat check failed (HTTP ${response.status})`) }
+  } catch (error) {
+    return { usable: undefined, reason: error instanceof Error ? error.message : String(error) }
+  }
 }
 
 export async function tenantToken(base, appId, appSecret, signal) {
@@ -862,6 +899,7 @@ export function createFeishuProvider(config = {}, deps = {}) {
       appId: firstNonEmpty(entry.appId),
       appSecret: firstNonEmpty(entry.appSecret),
       defaultChatId: firstNonEmpty(entry.defaultChatId),
+      ownerOpenId: firstNonEmpty(entry.ownerOpenId),
       region,
       baseUrl: REGION_BASE[region] ?? REGION_BASE.feishu,
       credentialSource: 'account',
@@ -888,6 +926,9 @@ export function createFeishuProvider(config = {}, deps = {}) {
   return {
     id: 'feishu',
     label: 'Feishu / Lark',
+    // A chat_id belongs to the app that was added to the chat, so after a re-scan
+    // that creates a new app the remembered default chat is dead (issue #10).
+    defaultChatScopedToLogin: true,
     settings,
     settingsAsync,
 
@@ -900,6 +941,9 @@ export function createFeishuProvider(config = {}, deps = {}) {
         baseUrl: resolved.baseUrl,
         appId: resolved.appId,
         defaultChatId: resolved.defaultChatId,
+        ownerOpenId: resolved.ownerOpenId ?? '',
+        defaultChatUsable: undefined,
+        defaultChatError: '',
         credentialSource: resolved.credentialSource ?? '',
         error: '',
       }
@@ -912,6 +956,14 @@ export function createFeishuProvider(config = {}, deps = {}) {
         result.tokenOk = true
       } catch (error) {
         result.error = error instanceof Error ? error.message : String(error)
+      }
+      // A valid token says nothing about the chat: after a re-scan the old default
+      // chat belongs to the previous app, and every send answers 230002 while the
+      // status still read "ready" (issue #10). Ask the chat itself.
+      if (result.tokenOk && result.defaultChatId) {
+        const probe = await probeChatUsable(resolved, result.defaultChatId, signal)
+        result.defaultChatUsable = probe.usable
+        result.defaultChatError = probe.reason
       }
       return result
     },

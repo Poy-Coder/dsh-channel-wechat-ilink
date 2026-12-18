@@ -72,6 +72,13 @@ build running — the classic "I updated it and nothing changed".
   for `getupdates`; use one DSH per WeChat bot.
 - **`errcode -14` means back off.** The plugin pauses all requests for an hour
   rather than hammering the API; re-login with the QR script if it persists.
+- **Re-login to a different bot (0.1.47).** The state file records the
+  `ilink_bot_id` that wrote it. A different bot at startup drops the old
+  session→chat map, owner and inbound queue (the dedupe set survives) but keeps the
+  default chat, because that is the person's `ilink_user_id`. Context tokens are
+  stored per bot (`<ilink_bot_id>|<userId>`), so two bots of one WeChat user no
+  longer echo each other's token; pre-0.1.47 entries serve only the single-account
+  bot in `wechat-channel.json`.
 
 ## Releasing
 

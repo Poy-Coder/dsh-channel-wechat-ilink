@@ -144,6 +144,30 @@ const saveState = (state, account = accountIdFromArgv()) => {
 }
 
 /**
+ * What a fresh scan may inherit from the credentials it replaces.
+ *
+ * Feishu scopes `open_id` and `chat_id` to one app. A scan that comes back with a
+ * different `appId` is a *different* app, so everything remembered about the old one
+ * is dead: the default chat is a conversation the new bot was never added to (every
+ * send answers 230002 "Bot/User can NOT be out of the chat"), and `ownerOpenId` plus
+ * every `allowedUsers` entry name the previous app's open_ids, which no inbound
+ * message can ever carry. Carrying `defaultChatId` over made the channel look
+ * configured while nothing arrived and nothing sent (issue #10).
+ *
+ * `--fix` (same app) is the opposite case: the chat and the allowlist stay valid, so
+ * the remembered chat is kept.
+ *
+ * @returns {{ appChanged: boolean, defaultChatId?: string, previousAppId?: string }}
+ */
+export const appScopeOf = (previous, appId) => {
+  const previousAppId = String(previous?.appId ?? '').trim()
+  const appChanged = Boolean(previousAppId) && previousAppId !== String(appId ?? '').trim()
+  if (appChanged) return { appChanged, previousAppId }
+  const defaultChatId = String(previous?.defaultChatId ?? '').trim()
+  return { appChanged, ...(defaultChatId ? { defaultChatId } : {}) }
+}
+
+/**
  * Ask the platform to start a registration run.
  *
  * @param {{ origin?: string, createOnly?: boolean, appId?: string }} options
@@ -303,6 +327,7 @@ async function pollRun({ wait = false } = {}) {
 
     if (result.state === 'success') {
       const previous = readStateFor(account) ?? {}
+      const scope = appScopeOf(previous, result.appId)
       const state = {
         ...previous,
         ...(account ? {
@@ -313,7 +338,12 @@ async function pollRun({ wait = false } = {}) {
         appSecret: result.appSecret,
         region: result.tenantBrand === 'lark' ? 'lark' : 'feishu',
         ...(result.openId ? { ownerOpenId: result.openId } : {}),
-        ...(previous?.defaultChatId ? { defaultChatId: previous.defaultChatId } : {}),
+        ...(scope.defaultChatId ? { defaultChatId: scope.defaultChatId } : {}),
+      }
+      // A new app cannot use the previous app's chat or its open_id owner.
+      if (scope.appChanged) {
+        delete state.defaultChatId
+        if (!result.openId) delete state.ownerOpenId
       }
       const savedTo = saveState(state, account)
       removePending(pendingPath)
@@ -322,10 +352,21 @@ async function pollRun({ wait = false } = {}) {
         ...(account ? { account } : {}),
         appId: state.appId,
         region: state.region,
+        ...(state.ownerOpenId ? { ownerOpenId: state.ownerOpenId } : {}),
+        ...(scope.appChanged
+          ? { appChanged: true, previousAppId: scope.previousAppId, defaultChatIdCleared: true }
+          : {}),
         savedTo,
         next: account
           ? '账号已保存；重启 DSH 或等最多 15 秒自动接入，然后给这个机器人发一条飞书消息'
           : '在 profile 里打开 inboundEnabled，然后发一条飞书消息',
+        ...(scope.appChanged
+          ? {
+            warning: '换成了新应用：open_id 按应用分配，profile 里旧的 allowedUsers 已经不匹配，'
+              + '请把它改成新应用下你自己的 open_id'
+              + (state.ownerOpenId ? `（本次登录的 ownerOpenId：${state.ownerOpenId}）` : ''),
+          }
+          : {}),
       }
     }
     if (result.state === 'denied') { removePending(pendingPath); return { state: 'denied', hint: '用户在手机端取消了授权' } }
@@ -376,6 +417,7 @@ async function scan({ mode }) {
     if (result.state === 'error') { fail(`授权失败：${result.detail}`); return }
 
     // success
+    const scope = appScopeOf(existing, result.appId)
     const state = {
       ...existing,
       ...(account ? { label: labelFromArgv() || String(existing?.label ?? '').trim() || account } : {}),
@@ -383,7 +425,11 @@ async function scan({ mode }) {
       appSecret: result.appSecret,
       region: result.tenantBrand === 'lark' ? 'lark' : 'feishu',
       ...(result.openId ? { ownerOpenId: result.openId } : {}),
-      ...(existing?.defaultChatId ? { defaultChatId: existing.defaultChatId } : {}),
+      ...(scope.defaultChatId ? { defaultChatId: scope.defaultChatId } : {}),
+    }
+    if (scope.appChanged) {
+      delete state.defaultChatId
+      if (!result.openId) delete state.ownerOpenId
     }
     const savedTo = saveState(state, account)
     log('')
@@ -391,8 +437,17 @@ async function scan({ mode }) {
     if (account) log(`   账号:   ${account}${state.label ? `（${state.label}）` : ''}`)
     log(`   appId:  ${state.appId}`)
     log(`   region: ${state.region}`)
+    if (state.ownerOpenId) log(`   owner:  ${state.ownerOpenId}`)
     log(`   凭据：  ${savedTo}（0600）`)
     log('')
+    if (scope.appChanged) {
+      log(`⚠️  换成了新应用（旧 appId ${scope.previousAppId}）：`)
+      log('   · defaultChatId 已清空——新机器人不在旧会话里，留着只会让每次发送都报 230002；')
+      log('   · open_id 按应用分配，profile 里旧的 allowedUsers 已失效，请改成新应用下你的 open_id'
+        + (state.ownerOpenId ? `（本次登录的 ownerOpenId：${state.ownerOpenId}）` : '') + '；')
+      log('   · 旧会话映射、owner、待处理入站消息会在插件下次启动时按 appId 变化自动丢弃。')
+      log('')
+    }
     log('下一步：在 profile 里打开 inboundEnabled，然后发一条飞书消息。')
     return
   }
@@ -408,6 +463,7 @@ const status = () => {
     log(`标签:   ${state.label || account}`)
     log(`appId:  ${state.appId}`)
     log(`region: ${state.region ?? 'feishu'}`)
+    log(`owner:  ${state.ownerOpenId || '(未记录)'}`)
     log(`secret: ${state.appSecret ? '已保存（0600）' : '缺失'}`)
     log(`默认群: ${state.defaultChatId || '(未记录)'}`)
     return
@@ -416,6 +472,7 @@ const status = () => {
   else {
   log(`appId:  ${state.appId}`)
   log(`region: ${state.region ?? 'feishu'}`)
+  log(`owner:  ${state.ownerOpenId || '(未记录)'}`)
   log(`secret: ${state.appSecret ? '已保存（0600）' : '缺失'}`)
   log(`默认群: ${state.defaultChatId || '(未记录)'}`)
   }

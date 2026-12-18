@@ -24,7 +24,7 @@ dsh plugin add dsh-channel-wechat-ilink
 
 ```bash
 dsh plugin add https://github.com/Poy-Coder/dsh-channel-wechat-ilink
-dsh plugin add https://github.com/Poy-Coder/dsh-channel-wechat-ilink/releases/download/v0.1.46/dsh-channel-wechat-ilink-0.1.46.tgz
+dsh plugin add https://github.com/Poy-Coder/dsh-channel-wechat-ilink/releases/download/v0.1.47/dsh-channel-wechat-ilink-0.1.47.tgz
 ```
 
 依赖必须用扁平结构装（非 ASCII 目录下 pnpm 的软链会把路径写坏）：`pnpm install --node-linker=hoisted`。
@@ -129,6 +129,8 @@ dsh plugin add https://github.com/Poy-Coder/dsh-channel-wechat-ilink/releases/do
 - **没有历史消息接口**：断线后无法像飞书那样按时间补拉。用三层兜底——长轮询 2 分钟没完成就重建、游标 20 分钟没新消息就重置、每 2 分钟用**记下来的旧游标**冷读一次补投漏掉的消息（旧游标会重放它已越过的消息，实测有效）；
 - 只能在用户最近一次发消息后的 24 小时内主动推送；
 - 问答是纯文本编号：回数字选择，直接回文字就是补充。
+
+**换了 bot 重新扫码**：每次扫码写一份全新凭据，不继承旧的 `defaultChatId`；`ilink_bot_id` 和状态文件里记的不一样时，启动会丢弃旧的「会话→聊天」绑定、owner 和排队入站（`seenEvents` 保留），默认会话（你的微信号）不受影响。`context_token` 按 bot 分开存（`<ilink_bot_id>|<userId>`）：同一个微信号登录两个 bot，各自只用自己的 token；升级前写下的旧条目仍只给单账号那个 bot。
 
 ### 连接断开时不会吵你
 

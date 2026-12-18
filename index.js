@@ -337,7 +337,7 @@ function disposeAgentStreams() {
 
 
 function replyTargetOf(config, sessionId) {
-  return CHAT_MEMORY.get(sessionId) || provider().settings(config.accountId).defaultChatId
+  return CHAT_MEMORY.get(sessionId) || defaultChatIdOf(config)
 }
 
 /** Remember where a session came from, in memory and in the channel state file. */
@@ -348,7 +348,10 @@ function rememberChat(config, sessionId, { chatId, senderId }) {
   try {
     const state = readChannelState(config)
     const chats = { ...(state.chats ?? {}), [sessionId]: { chatId, senderId: String(senderId ?? ''), at: Date.now() } }
-    writeChannelState(config, { chats })
+    // A message arriving from a chat proves the bot is in it, so a chat that was
+    // once marked dead is usable again.
+    const stale = String(state.staleDefaultChatId ?? '').trim()
+    writeChannelState(config, { chats, ...(stale && stale === chatId ? { staleDefaultChatId: '' } : {}) })
   } catch {
     // Chat memory is a convenience; never let it block delivery.
   }
@@ -362,6 +365,183 @@ function loadChatMemory(config) {
     const chatId = String(info?.chatId ?? '').trim()
     if (sessionId && chatId) CHAT_MEMORY.set(sessionId, chatId)
   }
+}
+
+/** The config whose state file belongs to one account id (the row config if unknown). */
+function scopeForAccountId(config, accountId) {
+  const wanted = String(accountId ?? '').trim()
+  if (!wanted) return config
+  for (const account of allChannelAccounts(config)) {
+    if (account.id === wanted || account.accountId === wanted || account.appId === wanted) {
+      return configForAccount(config, account)
+    }
+  }
+  return config
+}
+
+/**
+ * The default chat this deployment may send to.
+ *
+ * A Feishu chat id belongs to the app that was added to it, so after a re-scan
+ * creates a new app the remembered `defaultChatId` names a conversation the bot is
+ * not in: every send answers 230002 "Bot/User can NOT be out of the chat" while the
+ * long connection still reports ready (issue #10). The login script clears the value
+ * on an app change; this covers a value that came from the row config or from a
+ * credentials file written before that fix — it is ignored until it changes, and
+ * the status report says why.
+ */
+function usableChatTarget(config, accountId, chatId) {
+  const target = String(chatId ?? '').trim()
+  if (!target) return ''
+  try {
+    if (String(readChannelState(scopeForAccountId(config, accountId)).staleDefaultChatId ?? '').trim() === target) {
+      return ''
+    }
+  } catch { /* an unreadable state file must not block sending */ }
+  return target
+}
+
+/** The default chat, or '' when the remembered one belongs to a previous app. */
+export function defaultChatIdOf(config, accountId = config?.accountId) {
+  let chatId = ''
+  try {
+    chatId = String(provider().settings(accountId)?.defaultChatId ?? '').trim()
+  } catch { chatId = '' }
+  return usableChatTarget(config, accountId, chatId)
+}
+
+/** Feishu's answer for "the bot is not a member of that chat". */
+const BOT_NOT_IN_CHAT = 230002
+const isBotNotInChat = (error) => errorText(error).includes(String(BOT_NOT_IN_CHAT))
+
+/**
+ * Forget a session→chat binding the bot can no longer post into.
+ *
+ * 230002 is not transient: the bot was removed from the chat, or the chat belongs
+ * to a previous app. Keeping the binding makes every later reply fail the same way,
+ * so drop it — the next message from a chat that does work rebinds it — and mark it
+ * as a dead default when it is the configured one.
+ * @returns {number} bindings forgotten
+ */
+export function forgetChatTarget(config, chatId) {
+  const target = String(chatId ?? '').trim()
+  if (!target) return 0
+  for (const [sessionId, id] of [...CHAT_MEMORY]) {
+    if (id === target) CHAT_MEMORY.delete(sessionId)
+  }
+  let forgotten = 0
+  try {
+    const state = readChannelState(config)
+    const chats = state.chats && typeof state.chats === 'object' ? state.chats : {}
+    const kept = {}
+    let changed = false
+    for (const [sessionId, info] of Object.entries(chats)) {
+      if (String(info?.chatId ?? '').trim() === target) { changed = true; forgotten += 1; continue }
+      kept[sessionId] = info
+    }
+    if (changed) writeChannelState(config, { chats: kept })
+    const configured = String(provider().settings(config.accountId)?.defaultChatId ?? '').trim()
+    if (configured === target && String(state.staleDefaultChatId ?? '').trim() !== target) {
+      writeChannelState(config, { staleDefaultChatId: target, staleDefaultChatAt: Date.now() })
+    }
+  } catch { /* best effort: the caller still rethrows the original error */ }
+  logInbound(config, {
+    event: 'outbound', result: 'chat-unreachable', level: 'warn', chatId: target, forgottenSessions: forgotten,
+  })
+  return forgotten
+}
+
+/**
+ * Watch outbound sends for a dead chat target.
+ *
+ * Every outbound path (mirror, card attach, plain reply, attachments, thinking
+ * process) goes through the provider, so wrapping it once covers all of them,
+ * including the tools. The wrapper only observes failures and rethrows untouched.
+ */
+function guardDeadChatTargets(config, active) {
+  if (!active || typeof active !== 'object') return
+  const observe = (accountId, chatId, error) => {
+    try {
+      if (!isBotNotInChat(error)) return
+      forgetChatTarget(scopeForAccountId(config, accountId), chatId)
+    } catch { /* never mask the provider's own error */ }
+  }
+  const wrap = (owner, method, chatOf) => {
+    const original = owner?.[method]
+    if (typeof original !== 'function') return
+    owner[method] = async function guarded(...args) {
+      try {
+        return await original.apply(this, args)
+      } catch (error) {
+        observe(args[0]?.accountId, chatOf(args[0]), error)
+        throw error
+      }
+    }
+  }
+  wrap(active, 'sendText', (input) => input?.chatId)
+  wrap(active, 'sendRichText', (input) => input?.chatId)
+  wrap(active, 'sendAttachment', (input) => input?.chatId)
+  wrap(active, 'cotCreate', (input) => input?.chatId)
+  wrap(active.card, 'attach', (input) => input?.chatId)
+}
+
+/**
+ * Drop the state that belongs to a previous Feishu app.
+ *
+ * open_id and chat_id are scoped to one app, so a re-scan that creates a new app
+ * invalidates everything the channel remembered: the session→chat map, the bound
+ * owner and the queued inbound messages all name the old app, where the new bot is
+ * not a member. Left in place, the status read "ready" while every send failed with
+ * 230002 and every inbound message was dropped as `sender not in allowedUsers`
+ * (issue #10). Recording which app owns the state makes the next app switch
+ * self-healing. The allowlist itself is the operator's decision: it is reported,
+ * never rewritten.
+ * @returns {boolean} true when stale state was dropped
+ */
+export function reconcileAppScope(config) {
+  let appId = ''
+  let defaultChatId = ''
+  try {
+    const settings = provider().settings(config.accountId) ?? {}
+    appId = String(settings.appId ?? '').trim()
+    defaultChatId = String(settings.defaultChatId ?? '').trim()
+  } catch { return false }
+  if (!appId) return false
+  let state = {}
+  try { state = readChannelState(config) } catch { return false }
+  const recorded = String(state.appId ?? '').trim()
+  if (recorded === appId) return false
+  if (!recorded) {
+    // First start after this field existed: it names the app the state belongs to.
+    writeChannelState(config, { appId })
+    return false
+  }
+  const chats = state.chats && typeof state.chats === 'object' ? state.chats : {}
+  for (const sessionId of Object.keys(chats)) CHAT_MEMORY.delete(sessionId)
+  // The session→chat map, the owner and the queue name ids of the previous login,
+  // so they go for every provider. Whether the *default chat* died with it is a
+  // provider question: a Feishu chat_id belongs to the app (dead), a WeChat default
+  // chat is the person's user id (may still work from a new bot).
+  const scoped = provider().defaultChatScopedToLogin !== false
+  const staleDefaultChatId = scoped
+    ? (defaultChatId || String(state.staleDefaultChatId ?? '').trim())
+    : ''
+  writeChannelState(config, {
+    appId,
+    chats: {},
+    owner: undefined,
+    pendingInbound: [],
+    staleDefaultChatId,
+    ...(staleDefaultChatId ? { staleDefaultChatAt: Date.now() } : {}),
+    appChangedFrom: recorded,
+    appChangedAt: Date.now(),
+  })
+  logInbound(config, {
+    event: 'channel', result: 'app-changed', level: 'warn',
+    appId, previousAppId: recorded, droppedChats: Object.keys(chats).length,
+    ...(staleDefaultChatId ? { staleDefaultChatId } : {}),
+  })
+  return true
 }
 
 /** Session events arrive hot; the state file is read at most once a second. */
@@ -1434,6 +1614,8 @@ const sendMessageTool = (config) => ({
     const accountId = accountIdForExec(config, exec)
     const sessionId = String(exec?.agent?.session?.id ?? exec?.agent?.id ?? '').trim()
     let settings = await provider().settingsAsync(accountId)
+    // A default chat left over from a previous app is not a destination (issue #10).
+    settings = { ...settings, defaultChatId: usableChatTarget(config, accountId, settings?.defaultChatId) }
     if (!settings?.defaultChatId) {
       const remembered = chatOfSession(config, sessionId)
       if (remembered) settings = { ...settings, defaultChatId: remembered }
@@ -1493,6 +1675,7 @@ const sendFileTool = (config) => ({
     const accountId = accountIdForExec(config, exec)
     const sessionId = String(exec?.agent?.session?.id ?? exec?.agent?.id ?? '').trim()
     let settings = await provider().settingsAsync(accountId)
+    settings = { ...settings, defaultChatId: usableChatTarget(config, accountId, settings?.defaultChatId) }
     if (!settings?.defaultChatId) {
       const remembered = chatOfSession(config, sessionId)
       if (remembered) settings = { ...settings, defaultChatId: remembered }
@@ -1536,6 +1719,44 @@ function nextStepsOf(config, result, inbound) {
   return steps
 }
 
+/**
+ * Warnings for a channel whose remembered identities do not match the app in use.
+ *
+ * Feishu scopes open_id and chat_id to one app. A re-scan that creates a new app
+ * leaves the profile's allowedUsers and the credentials' defaultChatId pointing at
+ * the previous app: inbound is dropped as "not in allowedUsers" and every send
+ * answers 230002, while the long connection still reports ready (issue #10). The
+ * channel heals what it can on its own; these lines name what only the operator can
+ * change — the allowlist and the default chat.
+ * @returns {string[]} warning lines, empty when everything matches
+ */
+export function appScopeWarnings(config, settings = {}) {
+  const warnings = []
+  const label = channelProfile(config ?? {}).label
+  const row = channelProfile(config ?? {}).fileSlug
+  const wechat = String(config?.provider ?? 'feishu').trim().toLowerCase() === 'wechat'
+  const allowed = Array.isArray(config?.allowedUsers)
+    ? config.allowedUsers.map((value) => String(value).trim()).filter(Boolean)
+    : []
+  const ownerId = String(settings.ownerOpenId ?? settings.userId ?? '').trim()
+  if (allowed.length > 0 && ownerId && !allowed.includes(ownerId)) {
+    warnings.push(wechat
+      ? `allowedUsers 里没有当前微信登录账号 ${ownerId}：user id 由登录决定，重新扫码后旧名单可能不再匹配。`
+        + `请把 profile 里 ${row}-channel 行的 allowedUsers 改成这个 id（主人仍可入站）。`
+      : `allowedUsers 里没有当前${label}应用的主人 ${ownerId}：open_id 按应用分配，换应用后旧名单不再匹配。`
+        + `请把 profile 里 ${row}-channel 行的 allowedUsers 改成这个 open_id（主人仍可入站）。`)
+  }
+  const defaultChatId = String(settings.defaultChatId ?? '').trim()
+  const stale = String(readChannelState(config ?? {}).staleDefaultChatId ?? '').trim()
+  if (defaultChatId && stale === defaultChatId) {
+    warnings.push(
+      `默认会话 ${defaultChatId} 属于上一个应用（机器人不在里面），已停止使用：`
+      + '请在凭据文件里更新 defaultChatId，或重新扫码。',
+    )
+  }
+  return warnings
+}
+
 const statusTool = (config) => ({
   name: `${channelProfile(config).toolPrefix}_channel_status`,
   description:
@@ -1552,6 +1773,10 @@ const statusTool = (config) => ({
         baseUrl: { type: 'string' },
         appId: { type: 'string' },
         defaultChatId: { type: 'string' },
+        ownerOpenId: { type: 'string' },
+        defaultChatUsable: { type: 'boolean' },
+        defaultChatError: { type: 'string' },
+        warnings: { type: 'array', items: { type: 'string' } },
         autoReply: { type: 'boolean' },
         streamingCards: { type: 'boolean' },
         permissionPreset: { type: 'string' },
@@ -1596,12 +1821,15 @@ const statusTool = (config) => ({
       const identity = isWechat
         ? `账号=${value.accountId || '(none)'} 默认会话=${value.defaultChatId || '(none)'}`
         : `appId=${value.appId || '(env/file)'} region=${value.region} defaultChatId=${value.defaultChatId || '(none)'}`
+          + ` owner=${value.ownerOpenId || '(unknown)'}`
+      const warnings = Array.isArray(value.warnings) ? value.warnings.filter(Boolean) : []
+      const warningText = warnings.length > 0 ? `\n${warnings.map((line) => `⚠️ ${line}`).join('\n')}` : ''
       const last = value.lastInboundAt
         ? new Date(value.lastInboundAt).toLocaleString('zh-CN')
         : '(还没收到过)'
       return [{
         type: 'text',
-        text: `${head}\n${identity}\n${inbound}`
+        text: `${head}\n${identity}\n${inbound}${warningText}`
           + `\n会话=${value.sessionId || '(none)'} 工作区=${value.workspacePath || '(none)'} `
           + `自动回传=${value.autoReply ? 'on' : 'off'} ${isWechat ? '分条发送' : '流式卡片'}=${value.streamingCards ? 'on' : 'off'}`
           + `\n最近入站=${last}`
@@ -1626,8 +1854,27 @@ const statusTool = (config) => ({
     const scopeConfig = account ? configForAccount(config, account) : config
     const inbound = inboundSnapshot()
     const result = await provider().checkStatus(exec?.signal, accountId)
+    // A channel can be "ready" and still be unable to deliver: a re-scan that
+    // creates a new app leaves the old chat and the old open_ids behind while the
+    // long connection reconnects fine (issue #10). Report that here, where the
+    // operator looks, instead of only in the log.
+    const allowed = Array.isArray(scopeConfig.allowedUsers)
+      ? scopeConfig.allowedUsers.map((value) => String(value).trim()).filter(Boolean)
+      : []
+    const ownerId = String(result.ownerOpenId ?? '').trim()
+    const defaultChatId = String(result.defaultChatId ?? '').trim()
+    const warnings = appScopeWarnings(scopeConfig, { ownerOpenId: ownerId, defaultChatId })
+    if (result.defaultChatUsable === false) {
+      warnings.push(
+        `默认会话 ${defaultChatId} 不可用：${result.defaultChatError || '机器人不在该会话里'}。`
+        + '换应用后旧会话会失效：给机器人发一条消息重新绑定，或把机器人拉回那个会话。',
+      )
+    }
     const state = {
       ...result,
+      ownerOpenId: ownerId,
+      allowedUsers: allowed,
+      warnings,
       autoReply: config.autoReply !== false,
       streamingCards: config.streamingCards !== false,
       permissionPreset: config.applyPermissionPreset === false
@@ -2193,7 +2440,7 @@ async function notifyProblem(config, { key, title, detail, chatId, minIntervalMs
   if (now - (problemNoticedAt.get(key) ?? 0) < floor) return false
   let target = String(chatId ?? '').trim()
   if (!target) {
-    try { target = String(provider().settings(config.accountId).defaultChatId ?? '').trim() } catch { target = '' }
+    target = defaultChatIdOf(config)
   }
   if (!target) return false
   if (!proactiveAllowed(target)) {
@@ -2304,7 +2551,7 @@ async function announceReady(config) {
   readyAnnounced = true
   if (config?.readyNotice === false) return
   try {
-    const chatId = String(provider().settings(config.accountId).defaultChatId ?? '').trim()
+    const chatId = defaultChatIdOf(config)
     if (!chatId) return
     if (!proactiveAllowed(chatId)) {
       logInbound(config, { event: 'channel', result: 'ready-notice-deferred', level: 'info', reason: 'no inbound conversation yet' })
@@ -2779,14 +3026,31 @@ function removePendingInbound(config, keys) {
  * which leaves a window where a stranger can take it. Providers that know who
  * logged in (WeChat stores the scanning user id with the bot token) hand it over
  * here, so the owner is fixed before the first message arrives.
+ *
+ * Feishu scopes open_id to one app, so a login-bound owner whose open_id differs
+ * from the credentials is a leftover from a previous app and is rebound; an owner
+ * bound by the first message is left alone, because that deployment never had a
+ * login owner to correct it with.
  */
 function bindOwnerFromCredentials(config) {
   try {
     const state = readChannelState(config)
-    if (String(state.owner?.openId ?? '').trim()) return
+    const existing = String(state.owner?.openId ?? '').trim()
     const settings = provider()?.settings?.(config.accountId)
-    const ownerId = String(settings?.userId ?? '').trim()
+    // Feishu writes the scanning user's open_id as `ownerOpenId`; WeChat stores the
+    // logged-in account as `userId`. Either way it is the identity the credentials
+    // prove, and open_id is per-app — a login-bound owner from a previous app is
+    // stale even though it looks like a valid binding.
+    const ownerId = String(settings?.ownerOpenId ?? settings?.userId ?? '').trim()
     if (!ownerId) return
+    if (existing) {
+      if (existing === ownerId || state.owner?.source !== 'login') return
+      writeChannelState(config, { owner: { openId: ownerId, at: Date.now(), source: 'login' } })
+      logInbound(config, {
+        event: 'inbound', result: 'owner-rebound', senderId: ownerId, previousOwner: existing, source: 'login',
+      })
+      return
+    }
     writeChannelState(config, { owner: { openId: ownerId, at: Date.now(), source: 'login' } })
     logInbound(config, { event: 'inbound', result: 'owner-bound', senderId: ownerId, source: 'login' })
   } catch { /* binding is best effort: the first-message path still covers it */ }
@@ -3212,7 +3476,8 @@ export async function statusText(ctx, config, chatId) {
     `工作区：${workspacePathFor(config)}`,
     `权限：${preset}`,
     `入站：${inbound.ready ? '已就绪' : `未就绪${inbound.error ? `（${inbound.error}）` : ''}`}`,
-    `目标群：${chatId || settings.defaultChatId || '(无)'}`,
+    `目标群：${chatId || defaultChatIdOf(config) || '(无)'}`,
+    ...appScopeWarnings(config, settings).map((line) => `⚠️ ${line}`),
     `问答：${config.questionCards === false ? '关闭' : '开启'}${pendingQuestions.size > 0 ? `（等待回答 ${pendingQuestions.size}）` : ''}`,
     `审批：${config.approvalPrompts === false ? '关闭' : '开启'}${pendingApprovals.size > 0 ? `（等待批准 ${pendingApprovals.size}）` : ''}`,
     `提供方：${provider().id}`,
@@ -3417,11 +3682,27 @@ export async function handleInboundEvent(ctx, config, data, seen) {
   // channel and later senders are refused. An unattended channel runs with
   // danger-full-access, so a stranger who finds the bot must not get a shell.
   if (allowed.length > 0) {
-    if (!allowed.includes(senderId)) {
+    const ownerId = String(readChannelState(config).owner?.openId ?? '').trim()
+    // The owner is the identity the credentials prove (or the one that bound the
+    // channel while the list was empty). Feishu scopes open_id to one app, so after
+    // a re-scan the list still names the previous app's open_ids and would lock the
+    // operator out of their own bot; the owner stays allowed and the mismatch is
+    // reported instead of silently widening the list for everyone else.
+    const owner = Boolean(ownerId) && ownerId === senderId
+    if (!allowed.includes(senderId) && !owner) {
       warnTo(ctx, `ignored message from ${senderId}: not in allowedUsers`)
-      log({ event: 'inbound', result: 'dropped', reason: 'sender not in allowedUsers', senderId })
+      log({
+        event: 'inbound', result: 'dropped', reason: 'sender not in allowedUsers', senderId,
+        ...(ownerId ? { ownerId, ownerAllowed: allowed.includes(ownerId) } : {}),
+      })
       markSeen()
       return
+    }
+    if (owner && !allowed.includes(senderId)) {
+      log({
+        event: 'inbound', result: 'owner-allowed', senderId,
+        reason: 'owner is not in allowedUsers (open_id is per app; update the profile)',
+      })
     }
   } else {
     const owner = readChannelState(config).owner
@@ -4124,7 +4405,7 @@ function questionChatOf(config, sessionId) {
   if (bound) return bound
   const pinned = String(config.sessionId ?? '').trim()
   if (pinned && pinned === sessionId) {
-    try { return String(provider().settings(config.accountId).defaultChatId ?? '') } catch { return '' }
+    return defaultChatIdOf(config)
   }
   return ''
 }
@@ -4846,6 +5127,9 @@ function startInboundForAccount(ctx, config, account) {
 
       // Outbound half: the answer to every inbound message travels back through
       // the durable-log feed, so no prompt instruction is needed.
+      // A new app (re-scan with a different appId) cannot use the chats, owner or
+      // queued messages of the old one; drop them before restoring the memory.
+      reconcileAppScope(config)
       loadChatMemory(config)
       // Dedupe survives restarts: a reconnecting long connection can redeliver
       // an event the previous process already handled.
@@ -4933,9 +5217,12 @@ function startInboundForAccount(ctx, config, account) {
         reconcileState.count += 1
         // The row rarely carries a chat id: the credential file does. Falling
         // back to it is what makes the catch-up run at all.
-        let chatId = String(config.defaultChatId ?? '').trim()
+        let chatId = usableChatTarget(config, config.accountId, config.defaultChatId)
         if (!chatId) {
-          try { chatId = String((await provider().settingsAsync(config.accountId))?.defaultChatId ?? '').trim() } catch { /* best effort */ }
+          try {
+            const resolved = await provider().settingsAsync(config.accountId)
+            chatId = usableChatTarget(config, config.accountId, resolved?.defaultChatId)
+          } catch { /* best effort */ }
         }
         if (!chatId) {
           logInbound(config, { event: 'reconcile', result: 'skipped', reason: 'no chat id' })
@@ -5142,6 +5429,9 @@ export function apply(ctx, config = {}) {
     // must stop renewing its "typing" indicator while the chat is deciding.
     isBlocked: () => pendingApprovals.size > 0,
   })
+  // A send into a chat the bot has left answers 230002; observe those so the dead
+  // binding is forgotten instead of failing every reply from then on (issue #10).
+  guardDeadChatTargets(config, activeProvider)
   const previousRun = readRuntimeMarker(config)
   const runtimeVersion = dshRuntimeVersion()
   // Ask the registry once a day whether a newer version exists; `/status` is where it
@@ -5200,7 +5490,7 @@ async function warnInboundDisabled(config) {
     const settings = provider()?.settings?.() ?? {}
     const configured = Boolean(settings.botToken || settings.appId)
     if (!configured) return
-    const chatId = String(settings.defaultChatId ?? '').trim() || currentSessionId(config)
+    const chatId = defaultChatIdOf(config) || currentSessionId(config)
     if (!chatId) return
     if (!proactiveAllowed(chatId)) {
       logInbound(config, { event: 'channel', result: 'inbound-disabled-notice-deferred', level: 'info', reason: 'no inbound conversation yet' })
