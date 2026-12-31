@@ -24,10 +24,14 @@ dsh plugin add dsh-channel-wechat-ilink
 
 ```bash
 dsh plugin add https://github.com/Poy-Coder/dsh-channel-wechat-ilink
-dsh plugin add https://github.com/Poy-Coder/dsh-channel-wechat-ilink/releases/download/v0.1.48/dsh-channel-wechat-ilink-0.1.48.tgz
+dsh plugin add https://github.com/Poy-Coder/dsh-channel-wechat-ilink/releases/download/v0.1.49/dsh-channel-wechat-ilink-0.1.49.tgz
 ```
 
 依赖必须用扁平结构装（非 ASCII 目录下 pnpm 的软链会把路径写坏）：`pnpm install --node-linker=hoisted`。
+
+## 版本兼容（DSH 0.4.x）
+
+manifest 里声明了 `engines.dsh`（当前 `>=0.2.2-rc.3 <0.5.0`），DSH 在加载前会按这个范围检查。0.1.49 起支持 DSH 0.4.x 全系，包括 `0.4.1-alpha.1`（此前从共享框架继承的 `<0.4.0` 上限会把它拒载）；`0.5.0` 仍会被拒。内置 runtime-mismatch 告警读取同一字段。更新到 0.1.49 后需要重启 DSH。
 
 ## 第一次安装：五步
 
@@ -130,6 +134,7 @@ dsh plugin add https://github.com/Poy-Coder/dsh-channel-wechat-ilink/releases/do
 - **没有历史消息接口**：断线后无法像飞书那样按时间补拉。用三层兜底——长轮询 2 分钟没完成就重建、游标 20 分钟没新消息就重置、每 2 分钟用**记下来的旧游标**冷读一次补投漏掉的消息（旧游标会重放它已越过的消息，实测有效）；
 - 只能在用户最近一次发消息后的 24 小时内主动推送；
 - 问答是纯文本编号：回数字选择，直接回文字就是补充。
+- **同步共享框架 0.9.60 的稳定性修复**（0.1.49）：裸 `/new` 现在会立即把新会话绑定到当前聊天并落盘；若状态文件里残留 `staleDefaultChatId`，状态探测或发送成功确认同一会话可用后会立刻清除，启动时立即复探、后台按 1→2→4…最多 30 分钟退避复探（健康时零 API 调用）。
 
 **换了 bot 重新扫码**：每次扫码写一份全新凭据，不继承旧的 `defaultChatId`；`ilink_bot_id` 和状态文件里记的不一样时，启动会丢弃旧的「会话→聊天」绑定、owner 和排队入站（`seenEvents` 保留），默认会话（你的微信号）不受影响。`context_token` 按 bot 分开存（`<ilink_bot_id>|<userId>`）：同一个微信号登录两个 bot，各自只用自己的 token；升级前写下的旧条目仍只给单账号那个 bot。
 

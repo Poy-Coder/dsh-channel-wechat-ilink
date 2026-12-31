@@ -452,6 +452,64 @@ export function forgetChatTarget(config, chatId) {
 }
 
 /**
+ * Clear the stale marker once something proves the chat is reachable again.
+ *
+ * The marker is written on a single 230002, but that error can be transient (or
+ * the chat can be re-opened) while the socket stays ready. Only evidence about
+ * the *same* chat clears it: a successful status probe, a successful send, or
+ * an inbound event from that chat. A failed or inconclusive check must leave it
+ * alone, and the configured chat id itself is never rewritten here.
+ *
+ * @param {object} config scope config whose state file owns the marker
+ * @param {string} chatId the chat proved reachable
+ * @param {string} source where the proof came from, for the diagnostics log
+ * @returns {boolean} true when a stale marker was cleared
+ */
+export function noteChatReachable(config, chatId, source = '') {
+  const target = String(chatId ?? '').trim()
+  if (!target) return false
+  try {
+    const state = readChannelState(config)
+    if (String(state.staleDefaultChatId ?? '').trim() !== target) return false
+    const cleared = writeChannelState(config, { staleDefaultChatId: '', staleDefaultChatAt: 0 })
+    if (cleared) {
+      logInbound(config, {
+        event: 'channel', result: 'default-chat-recovered', chatId: target, source: String(source || 'unknown'),
+      })
+    }
+    return cleared
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Re-probe a default chat marked stale by a failed send.
+ *
+ * `provider.checkStatus` has already verified that the bot can read the chat in
+ * question (Feishu's `probeChatUsable` returns `defaultChatUsable: true` only
+ * for an explicit successful history pull). Anything else — an unreachable
+ * chat, a scope error, a network failure, a provider without the probe — keeps
+ * the marker and returns false. The caller decides when to ask again.
+ *
+ * @param {object} config scope config whose state file owns the marker
+ * @returns {Promise<boolean>} true when a probe cleared the stale marker
+ */
+export async function recoverStaleDefaultChat(config, signal) {
+  let stale = ''
+  try { stale = String(readChannelState(config).staleDefaultChatId ?? '').trim() } catch { return false }
+  if (!stale) return false
+  try {
+    if (typeof provider().checkStatus !== 'function') return false
+    const result = await provider().checkStatus(signal, config.accountId)
+    if (result?.defaultChatUsable !== true) return false
+    return noteChatReachable(config, result.defaultChatId || stale, 'recovery-probe')
+  } catch {
+    return false
+  }
+}
+
+/**
  * Watch outbound sends for a dead chat target.
  *
  * Every outbound path (mirror, card attach, plain reply, attachments, thinking
@@ -470,12 +528,19 @@ function guardDeadChatTargets(config, active) {
     const original = owner?.[method]
     if (typeof original !== 'function') return
     owner[method] = async function guarded(...args) {
+      let result
       try {
-        return await original.apply(this, args)
+        result = await original.apply(this, args)
       } catch (error) {
         observe(args[0]?.accountId, chatOf(args[0]), error)
         throw error
       }
+      // The same call succeeding is proof the earlier 230002 is over. Clear
+      // the marker in the state file that owns this account's chat id.
+      try {
+        noteChatReachable(scopeForAccountId(config, args[0]?.accountId), chatOf(args[0]), 'send-ok')
+      } catch { /* a bookkeeping failure must never fail a sent message */ }
+      return result
     }
   }
   wrap(active, 'sendText', (input) => input?.chatId)
@@ -719,6 +784,12 @@ function replyText(record) {
 export function plainTextFromMarkdown(text) {
   return String(text ?? '')
     .replace(/^#{1,6}\s+/gm, '')
+    // A picture in a plain-text message would arrive as raw `![alt](path)`, and a
+    // local path means nothing in the chat: name it instead of pasting the syntax.
+    .replace(/!\[([^\]\n]*)\]\([^)\n]*\)/g, (_, alt) => {
+      const label = String(alt ?? '').trim()
+      return label ? `[图片：${label}]` : '[图片]'
+    })
     .replace(/\*\*([^*]+)\*\*/g, '$1')
     .replace(/__([^_]+)__/g, '$1')
     .replace(/`{1,3}([^`]+)`{1,3}/g, '$1')
@@ -1854,6 +1925,11 @@ const statusTool = (config) => ({
     const scopeConfig = account ? configForAccount(config, account) : config
     const inbound = inboundSnapshot()
     const result = await provider().checkStatus(exec?.signal, accountId)
+    // A successful probe proves the chat is reachable again: clear a stale
+    // marker before warnings and reply routing read the state below.
+    if (result?.defaultChatUsable === true) {
+      noteChatReachable(scopeForAccountId(config, accountId), result.defaultChatId, 'status-probe')
+    }
     // A channel can be "ready" and still be unable to deliver: a re-scan that
     // creates a new app leaves the old chat and the old open_ids behind while the
     // long connection reconnects fine (issue #10). Report that here, where the
@@ -2179,6 +2255,14 @@ const RECONCILE_COLD_MS = 30 * 60_000
 /** Idle time after which the chat stops counting as active. */
 const RECONCILE_ACTIVE_IDLE_MS = 10 * 60_000
 const RECONCILE_WARM_IDLE_MS = 60 * 60_000
+/**
+ * A chat marked stale by a failed send is re-probed while the inbound runtime is
+ * alive: first after a minute, then with a doubling backoff capped at 30 minutes.
+ * There is no API cost while the marker is absent; while it is present this is
+ * what notices that Feishu has restored the chat without a socket reconnect.
+ */
+const STALE_HEAL_INTERVAL_MS = 60_000
+const STALE_HEAL_MAX_MS = 30 * 60_000
 
 /**
  * Whether the catch-up poll runs at all.
@@ -3196,6 +3280,10 @@ async function switchToNewSession(ctx, config, { chatId, senderId, firstMessage 
   const previous = ownedHandleOf(config)
   setOwnedHandle(config, handle)
   writeChannelState(config, { sessionId })
+  // The chat that issued `/new` is also the new session's origin. Remembering
+  // it here (not only after a first prompt) keeps the binding across restarts
+  // and lets a successful inbound clear a stale marker from an older failure.
+  rememberChat(config, sessionId, { chatId, senderId })
   invalidateActiveSession()
   lastInboundAt = Date.now()
   if (previous && previous !== handle && (await isAgentIdle(previous.agent))) {
@@ -3216,7 +3304,6 @@ async function switchToNewSession(ctx, config, { chatId, senderId, firstMessage 
         content: [{ type: 'text', text: inboundUserText(firstMessage) }],
         source: { kind: 'user' },
       })
-      rememberChat(config, sessionId, { chatId, senderId })
     } catch (error) {
       warnTo(ctx, `delivery into the new session failed: ${errorText(error)}`)
       logInbound(config, { event: 'inbound', result: 'error', reason: errorText(error), sessionId, senderId, chatId })
@@ -5199,6 +5286,40 @@ function startInboundForAccount(ctx, config, account) {
       }, PENDING_INBOUND_RETRY_MS)
       pendingTimer.unref?.()
 
+      // Self-heal a default chat marked stale by a failed send. Only a positive
+      // Feishu probe clears it; failed checks keep the marker and back off so a
+      // permanently dead chat cannot burn the tenant's API quota. Runs even when
+      // `reconcile` is false because this protects replies, not history catch-up.
+      let staleCheckAt = 0
+      let staleCheckDelay = STALE_HEAL_INTERVAL_MS
+      let staleProbeInFlight = false
+      const staleProbe = () => {
+        if (disposed || staleProbeInFlight) return
+        const stale = String(readChannelState(config).staleDefaultChatId ?? '').trim()
+        if (!stale) {
+          staleCheckAt = 0
+          staleCheckDelay = STALE_HEAL_INTERVAL_MS
+          return
+        }
+        if (Date.now() < staleCheckAt) return
+        staleProbeInFlight = true
+        void recoverStaleDefaultChat(config)
+          .then((healed) => {
+            if (healed || !String(readChannelState(config).staleDefaultChatId ?? '').trim()) {
+              staleCheckAt = 0
+              staleCheckDelay = STALE_HEAL_INTERVAL_MS
+              return
+            }
+            staleCheckAt = Date.now() + staleCheckDelay
+            staleCheckDelay = Math.min(STALE_HEAL_MAX_MS, staleCheckDelay * 2)
+          })
+          .catch(() => {})
+          .finally(() => { staleProbeInFlight = false })
+      }
+      const staleTimer = setInterval(staleProbe, STALE_HEAL_INTERVAL_MS)
+      staleTimer.unref?.()
+      staleProbe()
+
       let connectionCleanup = () => {}
       // The long connection is best-effort: Feishu spreads events across an
       // app's sockets and silently drops the ones sent to a dying one. After a
@@ -5399,6 +5520,7 @@ function startInboundForAccount(ctx, config, account) {
         disposed = true
         clearInterval(releaseTimer)
         clearInterval(pendingTimer)
+        clearInterval(staleTimer)
         clearTimeout(reconcileTimer)
         clearConnectionWatch()
         try { offSessionEvent?.() } catch { /* ignore */ }

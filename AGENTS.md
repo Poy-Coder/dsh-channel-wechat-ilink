@@ -90,6 +90,13 @@ build running — the classic "I updated it and nothing changed".
   `text_item` (joined with `\n`). A voice item with no/blank transcript sets
   `unsupported = 'voice:no-text'`, which drops the message loudly instead of
   starting an empty turn. The SILK audio is never decoded.
+- **DSH 0.4.x range (0.1.49).** The generated manifest inherits the shared
+  source range `>=0.2.2-rc.3 <0.5.0` (no longer `<0.4.0`). 0.4.1-alpha.1 is
+  accepted; 0.5.0 is still rejected. The built-in runtime-mismatch warning reads
+  the same manifest. This release also carries the shared 0.9.60 framework
+  fixes: a bare `/new` remembers the new session→chat binding immediately, and
+  a stale default-chat marker self-heals after a positive probe or successful
+  send (startup probe plus capped backoff while stale).
 
 ## Releasing
 

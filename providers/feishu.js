@@ -24,9 +24,10 @@
  *   3. the credentials file <DSH_HOME>/feishu-channel.json
  */
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 const REGION_BASE = {
   feishu: 'https://open.feishu.cn',
@@ -417,6 +418,138 @@ export async function sendAttachment(base, token, { path, name }, target, signal
 // ---------------------------------------------------------------------------
 
 export const CARD_ELEMENT_ID = 'md_1'
+
+// ---------------------------------------------------------------------------
+// Card markdown images
+//
+// A card renders an image only from an image_key this app uploaded
+// (`im/v1/images`). Any other target — a local path, an http URL — is accepted
+// when the card entity is created, then rejected by every element write with
+// `200570 card contains invalid image keys`. On 2026-12-18 an answer ending in
+// `![Trellis 工作总览](</D:/tmp/trellis-desktop2.png>)` could not be written to
+// its streaming card: the turn fell back to a plain-text message, and the chat
+// showed the frozen card *and* the full text — the "two replies" report.
+//
+// The answer text is written by a model, so it cannot be trusted to be
+// card-safe: local pictures are uploaded and embedded by key, remote ones
+// become links, and anything unresolvable becomes a text marker. A picture
+// must never be the reason a card write fails.
+// ---------------------------------------------------------------------------
+
+/** An image key Feishu issued (`img_v3_...`): the only target a card accepts. */
+const CARD_IMAGE_KEY = /^img_[A-Za-z0-9_-]+$/
+/** `![alt](target)` — the target may be `<...>`-wrapped and carry a title. */
+const MARKDOWN_IMAGE = /!\[([^\]\n]*)\]\(([^)\n]*)\)/g
+const IMAGE_UPLOAD_CACHE_MAX = 64
+const imageUploadCache = new Map()
+
+/** The target of a markdown image, without `<...>` or a trailing title. */
+function imageTarget(raw) {
+  let value = String(raw ?? '').trim()
+  if (value.startsWith('<') && value.endsWith('>')) value = value.slice(1, -1).trim()
+  return value.replace(/\s+["'][^"']*["']\s*$/, '').trim()
+}
+
+const isWindowsPath = (value) => /^[A-Za-z]:[\\/]/.test(value) || value.startsWith('\\\\')
+
+/**
+ * Resolve one markdown image target to a local file path, or '' when it is not one.
+ *
+ * The GUI writes a Windows path as `/D:/tmp/a.png`; Node would read that as
+ * `D:\D:\tmp\a.png`, so the leading slash goes first — the same picture the GUI
+ * showed must not silently degrade to a placeholder.
+ */
+export function localImagePath(raw) {
+  let value = imageTarget(raw)
+  if (!value) return ''
+  if (/^file:\/\//i.test(value)) {
+    try { value = fileURLToPath(value) } catch { return '' }
+  } else if (/^\/[A-Za-z]:[\\/]/.test(value)) {
+    value = value.slice(1)
+  }
+  // `D:/x` is a drive, not a scheme; every other `scheme:` target is remote.
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(value) && !isWindowsPath(value)) return ''
+  if (process.platform === 'win32' ? !isWindowsPath(value) : !value.startsWith('/')) return ''
+  return value
+}
+
+/** Upload one local picture once per (path, mtime, size); '' when it cannot be used. */
+async function imageKeyForFile(base, token, path, signal) {
+  let stat
+  try { stat = statSync(path) } catch { return '' }
+  if (!stat.isFile() || stat.size <= 0 || stat.size > IMAGE_MAX_BYTES) return ''
+  if (!IMAGE_EXTENSIONS.has(extensionOf(path))) return ''
+  const cacheKey = `${base}|${path}|${stat.mtimeMs}:${stat.size}`
+  const cached = imageUploadCache.get(cacheKey)
+  if (cached) return cached
+  try {
+    const key = await uploadImage(base, token, { buffer: readFileSync(path), name: basename(path) }, signal)
+    if (imageUploadCache.size >= IMAGE_UPLOAD_CACHE_MAX) imageUploadCache.clear()
+    imageUploadCache.set(cacheKey, key)
+    return key
+  } catch {
+    // A failed upload (size, permission, network) must not fail the card write:
+    // the caller falls back to a text marker.
+    return ''
+  }
+}
+
+async function rewriteImagesInText(base, token, chunk, signal) {
+  const matches = [...chunk.matchAll(MARKDOWN_IMAGE)]
+  if (matches.length === 0) return chunk
+  let out = ''
+  let last = 0
+  for (const match of matches) {
+    out += chunk.slice(last, match.index)
+    last = match.index + match[0].length
+    const label = String(match[1] ?? '').trim()
+    const target = imageTarget(match[2])
+    if (CARD_IMAGE_KEY.test(target)) { out += match[0]; continue }
+    const local = localImagePath(match[2])
+    const key = local ? await imageKeyForFile(base, token, local, signal) : ''
+    if (key) { out += `![${label}](${key})`; continue }
+    if (/^https?:\/\//i.test(target)) { out += label ? `[${label}](${target})` : `[图片](${target})`; continue }
+    out += label ? `[图片：${label}]` : '[图片]'
+  }
+  return out + chunk.slice(last)
+}
+
+async function rewriteImageLine(base, token, line, signal) {
+  if (!line.includes('![')) return line
+  // Inline code is an example of the syntax, not a picture: only the prose around
+  // it is rewritten (`![alt](path)` quoted in backticks must survive intact).
+  const parts = line.split(/(`+[^`]*`+)/)
+  if (parts.length === 1) return rewriteImagesInText(base, token, line, signal)
+  const next = []
+  for (const part of parts) {
+    if (/^`+[^`]*`+$/.test(part)) { next.push(part); continue }
+    next.push(await rewriteImagesInText(base, token, part, signal))
+  }
+  return next.join('')
+}
+
+/**
+ * Make an answer's markdown safe to write into a card.
+ *
+ * Fenced code is left alone: an example of markdown image syntax is a sample,
+ * not a picture. Returns the input string itself when nothing needs rewriting,
+ * so the streaming path does no extra work for ordinary text.
+ */
+export async function cardSafeMarkdown(base, token, text, signal) {
+  const source = String(text ?? '')
+  if (!source.includes('![')) return source
+  const lines = source.split('\n')
+  let inFence = false
+  let changed = false
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index]
+    if (/^\s*```/.test(line)) { inFence = !inFence; continue }
+    if (inFence || !line.includes('![')) continue
+    const next = await rewriteImageLine(base, token, line, signal)
+    if (next !== line) { lines[index] = next; changed = true }
+  }
+  return changed ? lines.join('\n') : source
+}
 
 function cardJson(text, summary) {
   return {
@@ -1067,7 +1200,11 @@ export function createFeishuProvider(config = {}, deps = {}) {
       async create({ text, summary, accountId }, signal) {
         const account = String(accountId ?? '').trim()
         const resolved = await settingsAsync(account)
-        const cardId = await createCard(resolved.baseUrl, await token(account, signal), { text, summary }, signal)
+        const accessToken = await token(account, signal)
+        // The card is born with the answer's markdown; a local `![...](path)`
+        // in it would poison every later write (see `cardSafeMarkdown`).
+        const safe = await cardSafeMarkdown(resolved.baseUrl, accessToken, text, signal)
+        const cardId = await createCard(resolved.baseUrl, accessToken, { text: safe, summary }, signal)
         if (account && cardId) remember(cardAccounts, cardId, account)
         return cardId
       },
@@ -1095,7 +1232,13 @@ export function createFeishuProvider(config = {}, deps = {}) {
       async update({ cardId, content, sequence, elementId }, signal) {
         const account = cardAccounts.get(String(cardId ?? '').trim()) || ''
         const resolved = await settingsAsync(account)
-        await updateCardText(resolved.baseUrl, await token(account, signal), { cardId, content, sequence, elementId }, signal)
+        const accessToken = await token(account, signal)
+        // Only the answer element carries model markdown; footer writes
+        // (`note_1`) are the plugin's own `<font>` markup.
+        const safe = elementId && elementId !== CARD_ELEMENT_ID
+          ? content
+          : await cardSafeMarkdown(resolved.baseUrl, accessToken, content, signal)
+        await updateCardText(resolved.baseUrl, accessToken, { cardId, content: safe, sequence, elementId }, signal)
       },
       async close({ cardId, sequence, summary }, signal) {
         const account = cardAccounts.get(String(cardId ?? '').trim()) || ''

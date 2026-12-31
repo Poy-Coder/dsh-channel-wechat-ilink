@@ -53,13 +53,21 @@ export function inlineToPostElements(line) {
   // Ordered by how specific they are: a link may contain bold, code never does.
   // `_x_` only counts as emphasis at a word boundary: `snake_case_name` in an answer
   // is an identifier, and italicising half of it would be worse than leaving it alone.
-  const pattern = /(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\([^)]+\)|(?<![A-Za-z0-9_])_[^_\s][^_]*_(?![A-Za-z0-9_]))/g
+  const pattern = /(!\[[^\]]*\]\([^)]*\)|\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\([^)]+\)|(?<![A-Za-z0-9_])_[^_\s][^_]*_(?![A-Za-z0-9_]))/g
   let last = 0
   let match
   while ((match = pattern.exec(rest)) !== null) {
     if (match.index > last) elements.push({ tag: 'text', text: rest.slice(last, match.index) })
     const token = match[0]
-    if (token.startsWith('**')) {
+    if (token.startsWith('![')) {
+      // A `post` message has no image element: a remote picture becomes a link,
+      // a local one is only named — its file cannot travel inside the message.
+      const image = /^!\[([^\]]*)\]\(([^)]*)\)$/.exec(token)
+      const label = String(image?.[1] ?? '').trim()
+      const target = String(image?.[2] ?? '').trim().replace(/^</, '').replace(/>$/, '')
+      if (/^https?:\/\//i.test(target)) elements.push({ tag: 'a', text: label || '图片', href: target })
+      else elements.push({ tag: 'text', text: label ? `[图片：${label}]` : '[图片]' })
+    } else if (token.startsWith('**')) {
       elements.push({ tag: 'text', text: token.slice(2, -2), style: ['bold'] })
     } else if (token.startsWith('`')) {
       elements.push({ tag: 'text', text: token.slice(1, -1), style: ['italic'] })
